@@ -47,7 +47,9 @@ def _is_tool_followup(input_items: list[dict]) -> bool:
 class PipelineWrapper(BasePipelineWrapper):
     def setup(self) -> None:
         self.pipeline = Pipeline()
-        self.pipeline.add_component("llm", OpenAIChatGenerator(model=AGENT_MODEL))
+        self.pipeline.add_component(
+            "llm", OpenAIChatGenerator(model=AGENT_MODEL, generation_kwargs={"reasoning_effort": "none"})
+        )
         self.weather_agent = create_weather_agent()
 
     async def _enrich_with_weather(self, input_items: list[dict], messages: list[ChatMessage]) -> None:

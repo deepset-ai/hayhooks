@@ -102,7 +102,7 @@ weather_tool = Tool(
 class PipelineWrapper(BasePipelineWrapper):
     def setup(self) -> None:
         self.agent = Agent(
-            chat_generator=OpenAIChatGenerator(model="gpt-6-luna"),
+            chat_generator=OpenAIChatGenerator(model="gpt-6-luna", generation_kwargs={"reasoning_effort": "none"}),
             system_prompt=(
                 "You are a helpful weather assistant. "
                 "When the user asks about the weather, use the get_weather tool. "

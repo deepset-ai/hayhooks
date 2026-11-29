@@ -109,7 +109,7 @@ server_weather_tool = Tool(
 
 def create_weather_agent() -> Agent:
     return Agent(
-        chat_generator=OpenAIChatGenerator(model=WEATHER_AGENT_MODEL),
+        chat_generator=OpenAIChatGenerator(model=WEATHER_AGENT_MODEL, generation_kwargs={"reasoning_effort": "none"}),
         system_prompt=SERVER_WEATHER_SYSTEM_PROMPT,
         tools=[server_weather_tool],
         max_agent_steps=4,

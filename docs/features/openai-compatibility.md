@@ -353,7 +353,7 @@ async def _strip_tool_calls(gen: AsyncGenerator) -> AsyncGenerator:
 class PipelineWrapper(BasePipelineWrapper):
     def setup(self) -> None:
         self.pipeline = Agent(
-            chat_generator=OpenAIChatGenerator(model="gpt-6-luna"),
+            chat_generator=OpenAIChatGenerator(model="gpt-6-luna", generation_kwargs={"reasoning_effort": "none"}),
             system_prompt="You are a helpful assistant that can read files.",
             tools=[read_file_tool],
         )

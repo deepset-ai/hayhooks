@@ -43,7 +43,7 @@ class PipelineWrapper(BasePipelineWrapper):
     def setup(self) -> None:
         # Define a Haystack Agent that uses the weather tool.
         self.agent = Agent(
-            chat_generator=OpenAIChatGenerator(model="gpt-6-luna"),
+            chat_generator=OpenAIChatGenerator(model="gpt-6-luna", generation_kwargs={"reasoning_effort": "none"}),
             system_prompt="You're a helpful agent",
             tools=[weather_tool],
         )
