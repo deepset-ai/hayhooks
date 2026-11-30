@@ -62,7 +62,7 @@ def pipeline_modules(pipeline_name: str) -> dict[str, ModuleType]:
     """Return the sys.modules entries of a pipeline package: the package itself and its submodules."""
     return {
         name: module
-        for name, module in sys.modules.items()
+        for name, module in sys.modules.copy().items()
         if name == pipeline_name or name.startswith(f"{pipeline_name}.")
     }
 
@@ -78,7 +78,7 @@ def unload_pipeline_modules(pipeline_name: str) -> None:
     """
     for module_name in pipeline_modules(pipeline_name):
         log.debug("Removing module '{}' from sys.modules", module_name)
-        del sys.modules[module_name]
+        sys.modules.pop(module_name, None)
 
 
 def create_pipeline_wrapper_instance(pipeline_module: ModuleType, *, allow_durable: bool = True) -> BasePipelineWrapper:
@@ -97,11 +97,21 @@ def create_pipeline_wrapper_instance(pipeline_module: ModuleType, *, allow_durab
         PipelineModeError: If the wrapper is durable and ``allow_durable`` is ``False``.
         PipelineWrapperError: If instantiation or setup fails, or if no supported run methods are implemented.
     """
+    try:
+        wrapper_class = pipeline_module.PipelineWrapper
+    except AttributeError as error:
+        msg = f"Failed to create pipeline wrapper instance: {error}"
+        raise PipelineWrapperError(msg) from error
+    return initialize_wrapper(wrapper_class, allow_durable=allow_durable)
+
+
+def initialize_wrapper(wrapper_class: type[BasePipelineWrapper], *, allow_durable: bool = True) -> BasePipelineWrapper:
+    """Construct, set up and validate a wrapper from either a loaded module or an application package."""
     if not allow_durable:
-        reject_durable_wrapper(pipeline_module.PipelineWrapper)
+        reject_durable_wrapper(wrapper_class)
 
     try:
-        pipeline_wrapper = pipeline_module.PipelineWrapper()
+        pipeline_wrapper = wrapper_class()
     except Exception as e:
         error_msg = "Failed to create pipeline wrapper instance: " + str(e)
         if settings.show_tracebacks:

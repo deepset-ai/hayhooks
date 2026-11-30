@@ -1,7 +1,10 @@
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, TypeAlias
+
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hayhooks.server.exceptions import PipelineModeError, PipelineNotFoundError
 from hayhooks.server.utils.base_pipeline_wrapper import BasePipelineWrapper
@@ -16,9 +19,16 @@ class _PipelineRegistry:
     All pipelines are stored as BasePipelineWrapper instances (or subclasses like YAMLPipelineWrapper).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, declarations: Iterable["PipelineRegistration"] | None = None) -> None:
         self._pipelines: dict[str, BasePipelineWrapper] = {}
         self._metadata: dict[str, dict[str, Any]] = {}
+        self.app_scoped = declarations is not None
+        self._request_sources: ContextVar[dict[int, BasePipelineWrapper] | None] = ContextVar(
+            "request_sources", default=None
+        )
+        for registration in declarations or ():
+            self.add(registration.name, registration.wrapper, metadata=dict(registration.metadata))
+        self.declared_names = frozenset(self._pipelines)
 
     def add(
         self, name: str, pipeline_wrapper: BasePipelineWrapper, metadata: dict[str, Any] | None = None
@@ -63,7 +73,31 @@ class _PipelineRegistry:
             del self._metadata[name]
 
     def get(self, name: str) -> BasePipelineWrapper | None:
-        return self._pipelines.get(name)
+        wrapper = self._pipelines.get(name)
+        if wrapper is not None:
+            self.retain_source(wrapper)
+        return wrapper
+
+    def retain_source(self, wrapper: BasePipelineWrapper) -> None:
+        if (sources := self._request_sources.get()) is not None:
+            sources[id(wrapper)] = wrapper
+
+    def retain_request_sources(self, app: ASGIApp) -> ASGIApp:
+        """Keep resolved file packages available through the last byte of a streamed response."""
+
+        async def handle(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] != "http":
+                await app(scope, receive, send)
+                return
+            sources: dict[int, BasePipelineWrapper] = {}
+            token = self._request_sources.set(sources)
+            try:
+                await app(scope, receive, send)
+            finally:
+                sources.clear()
+                self._request_sources.reset(token)
+
+        return handle
 
     def get_metadata(self, name: str) -> dict[str, Any] | None:
         return self._metadata.get(name)
