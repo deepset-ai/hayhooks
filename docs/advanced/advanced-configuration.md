@@ -50,6 +50,42 @@ if __name__ == "__main__":
 
 This allows you to build custom applications with Hayhooks as the core engine while adding your own business logic and integrations.
 
+### Register wrappers from your Python package
+
+An application that ships its agents or pipelines as a Python package can pass imported
+`BasePipelineWrapper` classes to `create_app`. The mapping keys are the deployment names.
+For example, if your package already defines a `SupportAgent` wrapper:
+
+```python
+from hayhooks import create_app, run_app
+from my_assistant.agents import SupportAgent
+
+app = create_app(pipelines={"support": SupportAgent})
+
+if __name__ == "__main__":
+    run_app(app)
+```
+
+Hayhooks constructs the wrapper and calls its `setup()` once per application, in its
+original Python package. A wrapper implementing `run_api` or `run_api_async` gets a
+typed `POST /support/run` endpoint. Chat wrappers are available through the existing
+OpenAI-compatible endpoints under the same model name. An application can register the
+same class under another name to get a separate instance.
+
+Directory pipelines can run alongside these declarations. Give each a distinct name.
+The live deploy and undeploy endpoints return HTTP 409 for a name declared in Python;
+edit the mapping and restart the application to change it. Other names follow the normal
+runtime deployment setting. In durable mode the directory and the declarations form
+one fixed set at startup, and durable wrappers use the same execution and recovery routes
+as directory wrappers.
+
+Passing a mapping (including an empty mapping) gives the live app its own registry.
+File wrappers deployed alongside it use private Python packages. Use relative imports
+for siblings inside those wrappers. Applications configured with the same
+`HAYHOOKS_PIPELINES_DIR` share saved source files. Replacing an existing saved definition
+requires `overwrite=True`; a transient deployment in another app can be removed without
+deleting the saved definition.
+
 ### Example: API Key Authentication
 
 For a complete, production-oriented example that adds middleware-based API key authentication (multiple keys, Swagger Authorize button, timing-safe validation), see the [API Key Auth example](https://github.com/deepset-ai/hayhooks/tree/main/examples/programmatic/api_key_auth).

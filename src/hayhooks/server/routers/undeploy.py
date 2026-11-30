@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, Field
 
-from hayhooks.server.exceptions import PipelinePathError
+from hayhooks.server.exceptions import PipelineAlreadyExistsError, PipelinePathError
 from hayhooks.server.utils.deploy_utils import undeploy_pipeline_async
 
 router = APIRouter()
@@ -29,6 +29,8 @@ async def undeploy(
 ) -> UndeployResponse:
     try:
         await undeploy_pipeline_async(pipeline_name, request.app)
+    except PipelineAlreadyExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except PipelinePathError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     return UndeployResponse(success=True, name=pipeline_name)

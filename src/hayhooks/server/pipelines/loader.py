@@ -9,7 +9,7 @@ the root is part of the durable storage contract.
 
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from importlib.machinery import ModuleSpec
 from importlib.util import module_from_spec
 from os import PathLike
@@ -23,6 +23,7 @@ from hayhooks.server.pipelines.registry import ImmutablePipelineRegistry, Pipeli
 from hayhooks.server.utils.base_pipeline_wrapper import BasePipelineWrapper
 from hayhooks.server.utils.module_loader import (
     create_pipeline_wrapper_instance,
+    initialize_wrapper,
     load_pipeline_module,
     unload_pipeline_modules,
 )
@@ -48,7 +49,27 @@ def _package_name(pipeline_name: str) -> str:
     return f"{REGISTRY_ROOT}.p_{pipeline_name.encode().hex()}"
 
 
-def load_pipeline_registry(pipelines_dir: PathLike | str) -> ImmutablePipelineRegistry:
+def declared_registrations(
+    pipelines: Mapping[str, type[BasePipelineWrapper]], *, allow_durable: bool
+) -> Iterator[PipelineRegistration]:
+    """Load application-owned classes in their original Python packages."""
+    for name, wrapper_class in pipelines.items():
+        if not isinstance(name, str) or not _PIPELINE_NAME.fullmatch(name):
+            msg = f"Invalid pipeline name {name!r}: use letters, digits, '_' and '-'"
+            raise ValueError(msg)
+        if not isinstance(wrapper_class, type) or not issubclass(wrapper_class, BasePipelineWrapper):
+            msg = f"Pipeline {name!r} must be a BasePipelineWrapper class"
+            raise TypeError(msg)
+    for name, wrapper_class in pipelines.items():
+        wrapper = initialize_wrapper(wrapper_class, allow_durable=allow_durable)
+        yield PipelineRegistration(name, wrapper, create_pipeline_metadata(name, wrapper))
+
+
+def load_pipeline_registry(
+    pipelines_dir: PathLike | str,
+    *,
+    pipelines: Mapping[str, type[BasePipelineWrapper]] | None = None,
+) -> ImmutablePipelineRegistry:
     """
     Load every pipeline in *pipelines_dir* into an immutable registry, or fail without publishing any.
 
@@ -62,12 +83,18 @@ def load_pipeline_registry(pipelines_dir: PathLike | str) -> ImmutablePipelineRe
             or any pipeline fails to load or set up. Modules loaded so far are unloaded.
     """
     candidates = _discover_candidates(Path(pipelines_dir))
+    declarations = dict(pipelines or {})
+    if conflicts := candidates.keys() & declarations.keys():
+        msg = f"Pipeline names {sorted(conflicts)} are declared in both Python and the pipelines directory"
+        raise PipelineModuleLoadError(msg)
+    registrations = list(declared_registrations(declarations, allow_durable=True))
 
     sys.dont_write_bytecode = True
     unload_pipeline_modules(REGISTRY_ROOT)
     try:
         sys.modules[REGISTRY_ROOT] = module_from_spec(ModuleSpec(REGISTRY_ROOT, loader=None, is_package=True))
-        registry = ImmutablePipelineRegistry(_load_candidate(name, path) for name, path in candidates.items())
+        registrations.extend(_load_candidate(name, path) for name, path in candidates.items())
+        registry = ImmutablePipelineRegistry(registrations)
     except BaseException:
         unload_pipeline_modules(REGISTRY_ROOT)
         raise
@@ -80,9 +107,14 @@ def load_pipeline_registry(pipelines_dir: PathLike | str) -> ImmutablePipelineRe
     return registry
 
 
-def build_immutable_host(pipelines_dir: PathLike | str, build: Callable[[ImmutablePipelineRegistry], T]) -> T:
+def build_immutable_host(
+    pipelines_dir: PathLike | str,
+    build: Callable[[ImmutablePipelineRegistry], T],
+    *,
+    pipelines: Mapping[str, type[BasePipelineWrapper]] | None = None,
+) -> T:
     """Load the immutable registry and build its host; if either fails, unload the pipeline modules."""
-    registry = load_pipeline_registry(pipelines_dir)
+    registry = load_pipeline_registry(pipelines_dir, pipelines=pipelines)
     try:
         return build(registry)
     except BaseException:
