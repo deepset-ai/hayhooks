@@ -287,16 +287,16 @@ async def stream_chat_completion(
     ):
         response.raise_for_status()
 
-        async for line in response.aiter_lines():
-            content = await process_stream_line(line, stream_state)
-            if content:
-                response_parts.append(content)
-                await response_msg.stream_token(content)
-
-        # Cleanup any open steps
-        await close_current_step(stream_state)
-        for step in stream_state["tool_steps"].values():
-            await step.__aexit__(None, None, None)
+        try:
+            async for line in response.aiter_lines():
+                content = await process_stream_line(line, stream_state)
+                if content:
+                    response_parts.append(content)
+                    await response_msg.stream_token(content)
+        finally:
+            await close_current_step(stream_state)
+            for step in stream_state["tool_steps"].values():
+                await step.__aexit__(None, None, None)
 
     return "".join(response_parts)
 

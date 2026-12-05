@@ -1,7 +1,10 @@
+import json
 import logging
 import sys
+from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import uvicorn
 
@@ -341,3 +344,31 @@ async def test_default_app_shows_agent_tool_events(mock_chainlit_modules, monkey
     assert (read_step.name, read_step.input, read_step.output) == ("read_file", '{"path": "x"}', "missing")
     assert read_step.is_error and read_step.closed
     assert list(state["tool_steps"]) == ["b"]
+
+    opened = []
+    monkeypatch.setattr(sys.modules["chainlit"], "Step", lambda *a, **k: opened.append(FakeStep(*a, **k)) or opened[-1])
+
+    class DroppedStream:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            event = {"type": "hayhooks.tool_call", "data": {"call_id": "c", "name": "search", "arguments": "{}"}}
+            yield "data: " + json.dumps({"event": event})
+            raise httpx.ReadError("connection dropped")
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @asynccontextmanager
+        async def stream(self, *_args, **_kwargs):
+            yield DroppedStream()
+
+    monkeypatch.setattr(app.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(httpx.ReadError):
+        await app.stream_chat_completion("agent", [], MagicMock())
+    assert opened and all(step.closed for step in opened), "open tool steps close when the stream fails"

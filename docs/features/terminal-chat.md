@@ -56,6 +56,7 @@ Check the affected file or external system before repeating a write.
 A response is complete only after the server sends its completion marker.
 A lost connection or unfinished stream leaves the response marked incomplete.
 The terminal reports the known failure and a next action. It never automatically resends a request.
+If the server provides no cause, the terminal reports that uncertainty.
 
 A model output limit or Agent step limit also leaves the response incomplete.
 Narrow the request or adjust the deployed model's output limit or the Agent's `max_agent_steps`.
