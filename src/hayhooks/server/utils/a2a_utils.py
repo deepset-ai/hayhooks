@@ -1,4 +1,3 @@
-import importlib.util
 import traceback
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -448,11 +447,6 @@ class _DynamicA2ADispatcher:
         await router(child_scope, receive, send)
 
 
-def is_a2a_available() -> bool:
-    """Whether the optional ``a2a-sdk`` package is installed."""
-    return importlib.util.find_spec("a2a") is not None
-
-
 def _build_a2a_app(
     *,
     base_url: str | None,
@@ -524,14 +518,14 @@ def mount_a2a_app(
     path: str = "/a2a",
 ) -> None:
     """Mount the dynamic A2A dispatcher onto *app* at *path*."""
-    if not is_a2a_available():
+    try:
+        a2a_import.check()
+    except ImportError:
         msg = "A2A is enabled but not installed. Install with: pip install 'hayhooks[a2a]'"
         if isinstance(pipeline_registry, ImmutablePipelineRegistry):
-            raise PipelineModeError(msg)
+            raise PipelineModeError(msg) from None
         log.warning(msg)
         return
-
-    a2a_import.check()
     sub_app = _build_a2a_app(
         # The external URL is the server's public origin, as for the standalone server
         base_url=f"{settings.a2a_external_url.rstrip('/')}{app.root_path}{path}" if settings.a2a_external_url else None,

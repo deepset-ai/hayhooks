@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -426,11 +425,6 @@ class _ASGIHandler:
         await self._handler(scope, receive, send)
 
 
-def is_mcp_available() -> bool:
-    """Whether the optional ``mcp`` package is installed."""
-    return importlib.util.find_spec("mcp") is not None
-
-
 def mount_mcp_app(
     app: "FastAPI",
     pipeline_registry: PipelineRegistry,
@@ -443,14 +437,14 @@ def mount_mcp_app(
     Streamable HTTP is served directly at both ``{path}`` and ``{path}/``, legacy SSE at
     ``{path}/sse`` and ``{path}/messages/``, and health at ``{path}/status``.
     """
-    if not is_mcp_available():
+    try:
+        mcp_import.check()
+    except ImportError:
         msg = "MCP is enabled but not installed. Install with: pip install 'hayhooks[mcp]'"
         if isinstance(pipeline_registry, ImmutablePipelineRegistry):
-            raise PipelineModeError(msg)
+            raise PipelineModeError(msg) from None
         log.warning(msg)
         return None
-
-    mcp_import.check()
     server = create_mcp_server(registry=pipeline_registry, fastapi_app=app, allow_durable=True)
     session_manager, routes = _mcp_transports(server, json_response=False)
     streamable_endpoint = _ASGIHandler(session_manager.handle_request)
