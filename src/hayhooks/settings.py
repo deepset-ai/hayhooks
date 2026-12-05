@@ -81,8 +81,9 @@ class AppSettings(BaseSettings):
     a2a_enabled: bool = False
     a2a_path: str = "/a2a"
 
-    # Base URL advertised in A2A agent cards (e.g. when behind a reverse proxy).
-    # When empty, defaults to http://{a2a_host}:{a2a_port}
+    # Public origin advertised in A2A agent cards (e.g. when behind a reverse proxy).
+    # The main server appends root_path and a2a_path; when empty, the standalone server
+    # advertises http://{a2a_host}:{a2a_port} and the main server uses each request's URL
     a2a_external_url: str = ""
 
     # Accept A2A spec 0.3 requests on the same endpoints (many clients and
