@@ -56,7 +56,7 @@ hayhooks run --with-a2a
 
 Every endpoint below then lives under `/a2a`. With the default port, `weather_agent`'s card is at `http://localhost:1416/a2a/weather_agent/.well-known/agent-card.json`, and the card advertises `http://localhost:1416/a2a/weather_agent/`, built from the host of the request. Set `HAYHOOKS_A2A_EXTERNAL_URL` to the server's public origin, for example `https://agents.example.com`, to advertise a fixed URL instead. Hayhooks appends the root path and `/a2a`. Tasks live in the worker process that created them, so run one worker (`--workers 1`) or route each client to the same worker. Redeploying a pipeline starts it with no tasks.
 
-Set `HAYHOOKS_A2A_ENABLED=true` instead of the flag, and `HAYHOOKS_A2A_PATH` to change `/a2a`. Pipelines deployed or undeployed through the main server show up or disappear without a restart. In [durable mode](durable-execution.md#durable-mode), durable wrappers that implement a chat completion method are exposed too, and a task runs that method in the request.
+Set `HAYHOOKS_A2A_ENABLED=true` instead of the flag, and `HAYHOOKS_A2A_PATH` to change `/a2a` (see [Environment Variables](../reference/environment-variables.md#a2a)). Pipelines deployed or undeployed through the main server show up or disappear without a restart. In [durable mode](durable-execution.md#durable-mode), durable wrappers that implement a chat completion method are exposed too, and a task runs that method in the request.
 
 ## Which pipelines are exposed
 

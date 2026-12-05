@@ -55,7 +55,7 @@ With the default port, the endpoints are:
 - SSE at `http://localhost:1416/mcp/sse`
 - Health at `http://localhost:1416/mcp/status`
 
-Set `HAYHOOKS_MCP_ENABLED=true` instead of the flag, and `HAYHOOKS_MCP_PATH` to change `/mcp`. Pipelines that the `deploy_pipeline` and `undeploy_pipeline` tools add or remove also get or lose their HTTP routes on the main server. In [durable mode](durable-execution.md#durable-mode), durable wrappers are listed as tools too, and a tool call runs their `run_api` method in the request.
+Set `HAYHOOKS_MCP_ENABLED=true` instead of the flag, and `HAYHOOKS_MCP_PATH` to change `/mcp` (see [Environment Variables](../reference/environment-variables.md#mcp)). Pipelines that the `deploy_pipeline` and `undeploy_pipeline` tools add or remove also get or lose their HTTP routes on the main server. In [durable mode](durable-execution.md#durable-mode), durable wrappers are listed as tools too, and a tool call runs their `run_api` method in the request.
 
 ## Transports
 
