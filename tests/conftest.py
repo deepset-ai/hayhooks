@@ -1,3 +1,4 @@
+import os
 import shutil
 import sys
 from collections.abc import Iterator
@@ -207,6 +208,17 @@ def pytest_configure(config):
 def test_settings():
     settings.pipelines_dir = str(Path(__file__).parent / "pipelines")
     return settings
+
+
+@pytest.fixture(autouse=True)
+def restore_settings_and_env() -> Iterator[None]:
+    """`hayhooks run` writes settings and HAYHOOKS_* variables for worker processes; undo that after each test."""
+    saved_settings = dict(settings.__dict__)
+    saved_env = os.environ.copy()
+    yield
+    settings.__dict__.update(saved_settings)
+    os.environ.clear()
+    os.environ.update(saved_env)
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -67,14 +67,23 @@ class AppSettings(BaseSettings):
     # Port for the MCP app
     mcp_port: int = 1417
 
+    # Serve MCP from the main `hayhooks run` server at mcp_path
+    mcp_enabled: bool = False
+    mcp_path: str = "/mcp"
+
     # Host for the A2A app
     a2a_host: str = "localhost"
 
     # Port for the A2A app
     a2a_port: int = 1418
 
-    # Base URL advertised in A2A agent cards (e.g. when behind a reverse proxy).
-    # When empty, defaults to http://{a2a_host}:{a2a_port}
+    # Serve A2A from the main `hayhooks run` server at a2a_path
+    a2a_enabled: bool = False
+    a2a_path: str = "/a2a"
+
+    # Public origin advertised in A2A agent cards (e.g. when behind a reverse proxy).
+    # The main server appends root_path and a2a_path; when empty, the standalone server
+    # advertises http://{a2a_host}:{a2a_port} and the main server uses each request's URL
     a2a_external_url: str = ""
 
     # Accept A2A spec 0.3 requests on the same endpoints (many clients and

@@ -326,3 +326,31 @@ def test_monitoring_opt_out_propagates_to_reloaded_workers(monkeypatch, setting,
     assert result.exit_code == 0, result.output
     assert getattr(settings, setting) is False
     assert os.environ[variable] == "false"
+
+
+@pytest.mark.parametrize("setting,flag,variable", [
+    ("mcp_enabled", "--with-mcp", "HAYHOOKS_MCP_ENABLED"),
+    ("a2a_enabled", "--with-a2a", "HAYHOOKS_A2A_ENABLED"),
+])
+def test_protocol_flags_propagate_to_reloaded_workers(monkeypatch, setting, flag, variable):
+    import os
+    import uvicorn
+
+    monkeypatch.setattr(settings, setting, False)
+    monkeypatch.setenv(variable, "false")
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    result = runner.invoke(hayhooks_cli, ["run", "--reload", flag])
+    assert result.exit_code == 0, result.output
+    assert getattr(settings, setting) is True
+    assert os.environ[variable] == "true"
+
+
+@pytest.mark.parametrize("setting", ["mcp_enabled", "a2a_enabled"])
+def test_multiple_workers_warn_when_a_protocol_is_enabled_by_setting(monkeypatch, caplog, setting):
+    import uvicorn
+
+    monkeypatch.setattr(settings, setting, True)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    result = runner.invoke(hayhooks_cli, ["run", "--workers", "2"])
+    assert result.exit_code == 0, result.output
+    assert "MCP SSE sessions and A2A tasks live in one worker process" in caplog.text

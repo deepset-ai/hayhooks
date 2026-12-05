@@ -233,6 +233,16 @@ more frequently.
 - Default: `1417`
 - Description: Port for the MCP server
 
+### HAYHOOKS_MCP_ENABLED
+
+- Default: `false`
+- Description: Serve MCP from the main `hayhooks run` server, on its port. Same as `hayhooks run --with-mcp`. See [Serve from the main server](../features/mcp-support.md#serve-from-the-main-server)
+
+### HAYHOOKS_MCP_PATH
+
+- Default: `/mcp`
+- Description: URL path where MCP is mounted on the main server
+
 ## A2A
 
 ### HAYHOOKS_A2A_HOST
@@ -245,10 +255,20 @@ more frequently.
 - Default: `1418`
 - Description: Port for the A2A server
 
+### HAYHOOKS_A2A_ENABLED
+
+- Default: `false`
+- Description: Serve A2A from the main `hayhooks run` server, on its port. Same as `hayhooks run --with-a2a`. See [Serve from the main server](../features/a2a-support.md#serve-from-the-main-server)
+
+### HAYHOOKS_A2A_PATH
+
+- Default: `/a2a`
+- Description: URL path where A2A is mounted on the main server
+
 ### HAYHOOKS_A2A_EXTERNAL_URL
 
 - Default: `""` (empty)
-- Description: Base URL advertised in A2A agent cards (e.g. when Hayhooks runs behind a reverse proxy). When empty, defaults to `http://{HAYHOOKS_A2A_HOST}:{HAYHOOKS_A2A_PORT}`
+- Description: Public origin advertised in A2A agent cards, e.g. `https://agents.example.com` when Hayhooks runs behind a reverse proxy. The standalone `hayhooks a2a run` server uses it as is and, when empty, advertises `http://{HAYHOOKS_A2A_HOST}:{HAYHOOKS_A2A_PORT}`. The main server appends its root path and `HAYHOOKS_A2A_PATH`, and when empty, builds the URL from each request
 
 ### HAYHOOKS_A2A_V0_3_COMPAT
 
