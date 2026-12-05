@@ -343,3 +343,14 @@ def test_protocol_flags_propagate_to_reloaded_workers(monkeypatch, setting, flag
     assert result.exit_code == 0, result.output
     assert getattr(settings, setting) is True
     assert os.environ[variable] == "true"
+
+
+@pytest.mark.parametrize("setting", ["mcp_enabled", "a2a_enabled"])
+def test_multiple_workers_warn_when_a_protocol_is_enabled_by_setting(monkeypatch, caplog, setting):
+    import uvicorn
+
+    monkeypatch.setattr(settings, setting, True)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    result = runner.invoke(hayhooks_cli, ["run", "--workers", "2"])
+    assert result.exit_code == 0, result.output
+    assert "MCP SSE sessions and A2A tasks live in one worker process" in caplog.text

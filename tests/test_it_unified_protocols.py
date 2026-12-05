@@ -191,6 +191,29 @@ def test_runtime_deploy_rejects_a_name_taken_by_a_mount(protocols_enabled, name:
         assert name not in registry.get_names()
 
 
+def test_runtime_deploy_rejects_a_mount_name_before_running_setup(protocols_enabled, tmp_path: Path) -> None:
+    marker = tmp_path / "setup-ran"
+    wrapper = f"""
+from pathlib import Path
+
+from hayhooks import BasePipelineWrapper
+
+
+class PipelineWrapper(BasePipelineWrapper):
+    def setup(self) -> None:
+        Path({str(marker)!r}).touch()
+
+    def run_api(self, value: int) -> int:
+        return value
+"""
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/deploy_files", json={"name": "mcp", "files": {"pipeline_wrapper.py": wrapper}, "save_files": False}
+        )
+    assert response.status_code == 422, response.text
+    assert not marker.exists(), "setup() must not run for a rejected name"
+
+
 def test_protocols_are_not_served_by_default(client: TestClient) -> None:
     assert client.post("/mcp", json={}).status_code == 404
     assert client.get("/mcp/status").status_code == 404

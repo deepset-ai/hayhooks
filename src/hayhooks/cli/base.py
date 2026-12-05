@@ -156,13 +156,6 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
             _set_env("HAYHOOKS_CHAINLIT_CUSTOM_ELEMENTS_DIR", chainlit_custom_elements_dir)
             settings.chainlit_custom_elements_dir = chainlit_custom_elements_dir
 
-    if (with_mcp or with_a2a) and workers > 1:
-        log.warning(
-            "MCP SSE sessions and A2A tasks live in one worker process. With --workers {}, a follow-up request "
-            "can reach another worker and fail. Use --workers 1, or sticky sessions and MCP streamable HTTP.",
-            workers,
-        )
-
     if with_mcp:
         _set_env("HAYHOOKS_MCP_ENABLED", "true")
         settings.mcp_enabled = True
@@ -170,6 +163,13 @@ def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if with_a2a:
         _set_env("HAYHOOKS_A2A_ENABLED", "true")
         settings.a2a_enabled = True
+
+    if (settings.mcp_enabled or settings.a2a_enabled) and workers > 1:
+        log.warning(
+            "MCP SSE sessions and A2A tasks live in one worker process. With --workers {}, a follow-up request "
+            "can reach another worker and fail. Use --workers 1, or sticky sessions and MCP streamable HTTP.",
+            workers,
+        )
 
     if with_tracing is not None:
         _set_env("HAYHOOKS_TRACING_ENABLED", str(with_tracing).lower())

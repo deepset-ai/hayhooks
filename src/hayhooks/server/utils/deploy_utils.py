@@ -1013,6 +1013,7 @@ def deploy_pipeline_files(
     """
     require_live_deployment(app)
     validate_pipeline_name(pipeline_name)
+    _reject_mounted_name(app, pipeline_name)
     validate_file_keys(files)
     if save_files:
         validate_pipeline_files(pipeline_name, files, settings.pipelines_dir)
@@ -1096,6 +1097,7 @@ def deploy_pipeline_yaml(
     """
     require_live_deployment(app)
     validate_pipeline_name(pipeline_name)
+    _reject_mounted_name(app, pipeline_name)
     _pipeline_source_paths(Path(settings.pipelines_dir), pipeline_name)
     with trace_operation(
         SPAN_PIPELINE_DEPLOY,
