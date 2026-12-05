@@ -46,6 +46,18 @@ HAYHOOKS_A2A_V0_3_COMPAT=true       # Also accept A2A spec 0.3 requests
                                     # (used by older clients and tools)
 ```
 
+### Serve from the main server
+
+`hayhooks run` can serve A2A on the same port as the OpenAI-compatible routes:
+
+```bash
+hayhooks run --with-a2a
+```
+
+Every endpoint below then lives under `/a2a`. With the default port, `weather_agent`'s card is at `http://localhost:1416/a2a/weather_agent/.well-known/agent-card.json`, and the card advertises `http://localhost:1416/a2a/weather_agent/`, built from the host of the request. Set `HAYHOOKS_A2A_EXTERNAL_URL` to the server's public origin, for example `https://agents.example.com`, to advertise a fixed URL instead. Hayhooks appends the root path and `/a2a`. Tasks live in the worker process that created them, so run one worker (`--workers 1`) or route each client to the same worker. Redeploying a pipeline starts it with no tasks.
+
+Set `HAYHOOKS_A2A_ENABLED=true` instead of the flag, and `HAYHOOKS_A2A_PATH` to change `/a2a`. Pipelines deployed or undeployed through the main server show up or disappear without a restart. In [durable mode](durable-execution.md#durable-mode), durable wrappers that implement a chat completion method are exposed too, and a task runs that method in the request.
+
 ## Which pipelines are exposed
 
 A deployed pipeline is exposed as an A2A agent when it implements `run_chat_completion` or `run_chat_completion_async` — the same methods used by the [OpenAI-compatible chat endpoints](openai-compatibility.md). No extra method is needed.
@@ -157,7 +169,6 @@ See [examples/a2a_multi_agent](https://github.com/deepset-ai/hayhooks/tree/main/
 
 - **Request headers**: A2A calls leave the optional typed [`headers` parameter](../concepts/pipeline-wrapper.md#request-headers) at `None`; transport headers are not forwarded to the wrapper.
 - **Request-bound task execution**: Hayhooks currently treats A2A as a chat-shaped bridge. Each task runs inside the request handler by calling `run_chat_completion` / `run_chat_completion_async`, so non-streaming `SendMessage` returns after the task has completed or failed. This means detached task execution via [`returnImmediately`](https://a2a-protocol.org/latest/specification/#322-sendmessageconfiguration), [`input-required`](https://a2a-protocol.org/latest/specification/#63-multi-turn-interaction) pauses, and [push notification delivery](https://a2a-protocol.org/latest/specification/#353-push-notification-delivery) are not supported yet.
-- **Static agents list**: A2A routes are built from the registry at startup. Pipelines deployed or undeployed at runtime require restarting `hayhooks a2a run`.
 - **Durable mode**: with `HAYHOOKS_DURABLE_MODE=true`, `hayhooks a2a run` loads its pipelines once at startup like the main server's [durable mode](durable-execution.md#durable-mode). An exposable pipeline whose agent card is malformed or whose path is reserved fails startup instead of being skipped, and a durable wrapper fails startup, since A2A execution is not durable.
 - **In-memory task store**: task state is kept in memory and lost on restart.
 - **Path-prefixed agent cards**: one server hosts many agents, so cards live under `/{pipeline_name}/.well-known/agent-card.json` instead of the domain root. If a consumer requires strict root-level discovery, run one A2A server instance per agent (separate `--pipelines-dir` and `--port`).

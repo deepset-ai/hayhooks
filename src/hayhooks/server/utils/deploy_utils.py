@@ -19,6 +19,7 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.datastructures import Headers
+from starlette.routing import Mount
 
 from hayhooks.server.exceptions import (
     PipelineAlreadyExistsError,
@@ -880,6 +881,13 @@ def _restore_replaced_pipeline(
         raise PipelineRollbackError(msg) from error
 
 
+def _reject_mounted_name(app: FastAPI | None, pipeline_name: str) -> None:
+    """A mount at /{pipeline_name}, e.g. /mcp or /chat, would shadow the pipeline's /run route."""
+    if app is not None and any(isinstance(r, Mount) and r.path == f"/{pipeline_name}" for r in app.routes):
+        msg = f"Pipeline name '{pipeline_name}' is taken by the server's /{pipeline_name} mount; rename the pipeline"
+        raise PipelinePathError(msg)
+
+
 def commit_prepared_pipeline(
     prepared: PreparedPipeline,
     app: FastAPI | None = None,
@@ -909,6 +917,7 @@ def commit_prepared_pipeline(
     """
     require_live_deployment(app)
     validate_pipeline_name(prepared.name)
+    _reject_mounted_name(app, prepared.name)
     if source_files is not None or (overwrite and cleanup_files_on_overwrite):
         validate_pipeline_files(prepared.name, source_files or {}, settings.pipelines_dir)
         _pipeline_source_paths(Path(settings.pipelines_dir), prepared.name)

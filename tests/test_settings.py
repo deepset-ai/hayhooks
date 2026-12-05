@@ -162,6 +162,7 @@ def test_additional_python_path_in_sys_path_via_env(monkeypatch, test_settings):
         # Set a test path via environment variable
         test_path = "/test/python/path"
         monkeypatch.setenv("HAYHOOKS_ADDITIONAL_PYTHON_PATH", test_path)
+        monkeypatch.setattr(test_settings, "additional_python_path", AppSettings().additional_python_path)
 
         # Reimport create_app after monkeypatch.setenv
         from hayhooks.server.app import create_app

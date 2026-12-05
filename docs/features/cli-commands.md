@@ -69,6 +69,9 @@ hayhooks run --additional-python-path ./custom_code
 # Reload on changes (development)
 hayhooks run --reload
 
+# Serve MCP at /mcp and A2A at /a2a on the same port
+hayhooks run --with-mcp --with-a2a
+
 # Disable local trace inspection if it is not needed
 hayhooks run --without-tracing
 ```
@@ -96,6 +99,8 @@ connection pinned to one process or an external OTLP backend for aggregate histo
 | `--with-chainlit` | | Mount the embedded Chainlit UI | `false` |
 | `--chainlit-path` | | Chainlit mount path | `/chat` |
 | `--chainlit-custom-elements-dir` | | Directory of custom JSX elements | Unset |
+| `--with-mcp` | | Serve [MCP](mcp-support.md#serve-from-the-main-server) at `/mcp` | `false` |
+| `--with-a2a` | | Serve [A2A](a2a-support.md#serve-from-the-main-server) at `/a2a` | `false` |
 | `--with-monitoring/--without-monitoring` | | Authenticated durable execution indexing and collection routes | Enabled by settings (`true`) |
 | `--with-tracing/--without-tracing` | | Authenticated local trace API for terminal inspection | Enabled by settings (`true`) |
 
