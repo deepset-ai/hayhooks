@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 from haystack.lazy_imports import LazyImport
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Receive, Scope, Send
 
 from hayhooks.server.exceptions import PipelineModeError
@@ -363,25 +363,38 @@ def create_mcp_server(
     return server
 
 
-def create_starlette_app(server: "Server", *, debug: bool = False, json_response: bool = False) -> "Starlette":
-    """
-    Create a Starlette app for the MCP server.
-    """
-    mcp_import.check()
-
-    # Setup the Streamable HTTP session manager
+def _mcp_transports(server: "Server", *, json_response: bool) -> tuple["StreamableHTTPSessionManager", list[BaseRoute]]:
+    """Build the streamable HTTP session manager and the routes for legacy SSE and health."""
     session_manager = StreamableHTTPSessionManager(
         app=server,
         event_store=None,
         json_response=json_response,
         stateless=True,
     )
-
-    # Setup the SSE server
     sse = SseServerTransport("/messages/")
 
-    async def handle_streamable_http(scope: Scope, receive: Receive, send: Send) -> None:
-        await session_manager.handle_request(scope, receive, send)
+    async def handle_sse(request):
+        async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
+            await server.run(streams[0], streams[1], server.create_initialization_options())
+        return Response()
+
+    async def handle_status(_request):
+        return JSONResponse({"status": "ok"})
+
+    routes = [
+        Route("/sse", endpoint=handle_sse),
+        Route("/status", endpoint=handle_status),
+        Mount("/messages/", app=sse.handle_post_message),
+    ]
+    return session_manager, routes
+
+
+def create_starlette_app(server: "Server", *, debug: bool = False, json_response: bool = False) -> "Starlette":
+    """
+    Create a Starlette app for the MCP server.
+    """
+    mcp_import.check()
+    session_manager, routes = _mcp_transports(server, json_response=json_response)
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncGenerator[None, None]:  # noqa: ARG001
@@ -392,22 +405,9 @@ def create_starlette_app(server: "Server", *, debug: bool = False, json_response
             finally:
                 log.info("Hayhooks MCP server shutting down...")
 
-    async def handle_sse(request):
-        async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-            await server.run(streams[0], streams[1], server.create_initialization_options())
-        return Response()
-
-    async def handle_status(request):  # noqa: ARG001
-        return JSONResponse({"status": "ok"})
-
     app = Starlette(
         debug=debug,
-        routes=[
-            Route("/sse", endpoint=handle_sse),
-            Route("/status", endpoint=handle_status),
-            Mount("/messages/", app=sse.handle_post_message),
-            Mount("/mcp", app=handle_streamable_http),
-        ],
+        routes=[*routes, Mount("/mcp", app=session_manager.handle_request)],
         lifespan=lifespan,
     )
 
@@ -452,31 +452,9 @@ def mount_mcp_app(
 
     mcp_import.check()
     server = create_mcp_server(registry=pipeline_registry, fastapi_app=app, allow_durable=True)
-    session_manager = StreamableHTTPSessionManager(
-        app=server,
-        event_store=None,
-        json_response=False,
-        stateless=True,
-    )
-    sse = SseServerTransport("/messages/")
+    session_manager, routes = _mcp_transports(server, json_response=False)
     streamable_endpoint = _ASGIHandler(session_manager.handle_request)
-
-    async def handle_sse(request):
-        async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-            await server.run(streams[0], streams[1], server.create_initialization_options())
-        return Response()
-
-    async def handle_status(_request):
-        return JSONResponse({"status": "ok"})
-
-    sub_app = Starlette(
-        routes=[
-            Route("/", endpoint=streamable_endpoint),
-            Route("/sse", endpoint=handle_sse),
-            Route("/status", endpoint=handle_status),
-            Mount("/messages/", app=sse.handle_post_message),
-        ]
-    )
+    sub_app = Starlette(routes=[Route("/", endpoint=streamable_endpoint), *routes])
     app.router.routes.append(Route(path, endpoint=streamable_endpoint, include_in_schema=False))
     app.mount(path, sub_app, name="mcp")
     log.info("Mounted MCP server at '{}'", path)
