@@ -221,3 +221,11 @@ def test_tracing_slow_component_ms_env_var(monkeypatch):
     monkeypatch.setenv("HAYHOOKS_TRACING_SLOW_COMPONENT_MS", "2500")
     settings = AppSettings()
     assert settings.tracing_slow_component_ms == 2500
+
+
+@pytest.mark.parametrize("field", ["mcp_path", "a2a_path"])
+def test_protocol_mount_path_validation(field):
+    assert getattr(AppSettings(**{field: "/custom/"}), field) == "/custom"
+    for bad in ("", "/", "mcp"):
+        with pytest.raises(ValueError, match="non-root path starting with '/'"):
+            AppSettings(**{field: bad})

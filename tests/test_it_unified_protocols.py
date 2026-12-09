@@ -171,6 +171,35 @@ def test_runtime_deploy_and_undeploy_reach_both_protocols(protocols_enabled) -> 
         assert client.get("/a2a/chat/.well-known/agent-card.json").status_code == 404
 
 
+def test_mcp_deploy_and_undeploy_tools_update_http_and_a2a_routes(protocols_enabled) -> None:
+    with TestClient(create_app()) as client:
+        deploy_result = mcp_rpc(
+            client,
+            "tools/call",
+            {
+                "name": "deploy_pipeline",
+                "arguments": {
+                    "name": "chat",
+                    "files": {"pipeline_wrapper.py": CHAT_AND_API_WRAPPER},
+                    "save_files": False,
+                    "overwrite": False,
+                },
+            },
+        )
+        assert not deploy_result.get("isError")
+        assert client.post("/chat/run", json={"value": 7}).json() == {"result": 14}
+        assert client.get("/a2a/status").json()["agents"] == ["chat"]
+
+        undeploy_result = mcp_rpc(
+            client,
+            "tools/call",
+            {"name": "undeploy_pipeline", "arguments": {"pipeline_name": "chat"}},
+        )
+        assert not undeploy_result.get("isError")
+        assert client.post("/chat/run", json={"value": 7}).status_code == 404
+        assert client.get("/a2a/status").json()["agents"] == []
+
+
 def test_mounts_match_behind_a_proxy_that_strips_the_root_path(
     protocols_enabled, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,6 +247,16 @@ def test_protocols_are_not_served_by_default(client: TestClient) -> None:
     assert client.post("/mcp", json={}).status_code == 404
     assert client.get("/mcp/status").status_code == 404
     assert client.get("/a2a/status").status_code == 404
+    caps = client.get("/status").json()["capabilities"]
+    assert caps["mcp"] is False
+    assert caps["a2a"] is False
+
+
+def test_status_reports_enabled_protocol_capabilities(protocols_enabled) -> None:
+    with TestClient(create_app()) as client:
+        caps = client.get("/status").json()["capabilities"]
+        assert caps["mcp"] is True
+        assert caps["a2a"] is True
 
 
 @pytest.mark.skipif(not HAYSTACK_V3, reason="durable adapters require Haystack 3.1+")

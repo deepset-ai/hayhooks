@@ -148,11 +148,30 @@ def test_a2a_run_debug_enables_tracebacks(monkeypatch):
     monkeypatch.setattr(a2a_utils.a2a_import, "check", lambda: None)
 
     settings.show_tracebacks = False
-    result = runner.invoke(hayhooks_cli, ["a2a", "run", "--debug", "--pipelines-dir", "dummy_pipelines"])
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-a2a"):
+        result = runner.invoke(hayhooks_cli, ["a2a", "run", "--debug", "--pipelines-dir", "dummy_pipelines"])
 
     assert result.exit_code == 0, result.output
     assert settings.show_tracebacks is True
     assert calls, "uvicorn.run was not called"
+
+
+def test_mcp_run_emits_deprecation_warning(monkeypatch):
+    import uvicorn
+
+    from hayhooks.cli import mcp as mcp_cli
+    from hayhooks.server.utils import deploy_utils, mcp_utils
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(deploy_utils, "deploy_pipelines", lambda: None)
+    monkeypatch.setattr(mcp_utils, "create_mcp_server", lambda: object())
+    monkeypatch.setattr(mcp_utils, "create_starlette_app", lambda *args, **kwargs: object())
+    monkeypatch.setattr(mcp_cli.mcp_import, "check", lambda: None)
+
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-mcp"):
+        result = runner.invoke(hayhooks_cli, ["mcp", "run", "--pipelines-dir", "dummy_pipelines"])
+
+    assert result.exit_code == 0, result.output
 
 
 def test_status_command(monkeypatch):

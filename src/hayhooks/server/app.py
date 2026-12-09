@@ -395,6 +395,8 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     app.state.durable_redis_clients = ()
     app.state.durable_health = None
     app.state.mcp_session_manager = None
+    app.state.mcp_enabled = False
+    app.state.a2a_enabled = False
     app.state.monitoring_enabled = settings.monitoring_enabled
     app.state.dashboard_token = None
     if (
@@ -443,11 +445,12 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
         from hayhooks.server.utils.mcp_utils import mount_mcp_app
 
         app.state.mcp_session_manager = mount_mcp_app(app, pipeline_registry, path=settings.mcp_path)
+        app.state.mcp_enabled = app.state.mcp_session_manager is not None
 
     if settings.a2a_enabled:
         from hayhooks.server.utils.a2a_utils import mount_a2a_app
 
-        mount_a2a_app(app, pipeline_registry, path=settings.a2a_path)
+        app.state.a2a_enabled = mount_a2a_app(app, pipeline_registry, path=settings.a2a_path)
 
     if durable_mode:
         _add_immutable_pipelines(app, pipeline_registry)

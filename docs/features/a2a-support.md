@@ -25,30 +25,9 @@ The Hayhooks A2A Server:
 pip install "hayhooks[a2a]"
 ```
 
-### Start the A2A Server
+### Serve from the main server (Recommended) {#serve-from-the-main-server}
 
-```bash
-hayhooks a2a run
-```
-
-This starts the A2A server on `HAYHOOKS_A2A_HOST:HAYHOOKS_A2A_PORT` (default: `localhost:1418`), deploying pipelines from `HAYHOOKS_PIPELINES_DIR` (or `--pipelines-dir`).
-
-### Configuration
-
-Environment variables for the A2A server:
-
-```bash
-HAYHOOKS_A2A_HOST=localhost         # A2A server host
-HAYHOOKS_A2A_PORT=1418              # A2A server port
-HAYHOOKS_A2A_EXTERNAL_URL=          # Base URL advertised in agent cards
-                                    # (set when behind a reverse proxy)
-HAYHOOKS_A2A_V0_3_COMPAT=true       # Also accept A2A spec 0.3 requests
-                                    # (used by older clients and tools)
-```
-
-### Serve from the main server
-
-`hayhooks run` can serve A2A on the same port as the OpenAI-compatible routes:
+`hayhooks run` can serve A2A on the same port as the REST and OpenAI-compatible routes:
 
 ```bash
 hayhooks run --with-a2a
@@ -57,6 +36,29 @@ hayhooks run --with-a2a
 Every endpoint below then lives under `/a2a`. With the default port, `weather_agent`'s card is at `http://localhost:1416/a2a/weather_agent/.well-known/agent-card.json`, and the card advertises `http://localhost:1416/a2a/weather_agent/`, built from the host of the request. Set `HAYHOOKS_A2A_EXTERNAL_URL` to the server's public origin, for example `https://agents.example.com`, to advertise a fixed URL instead. Hayhooks appends the root path and `/a2a`. Tasks live in the worker process that created them, so run one worker (`--workers 1`) or route each client to the same worker. Redeploying a pipeline starts it with no tasks.
 
 Set `HAYHOOKS_A2A_ENABLED=true` instead of the flag, and `HAYHOOKS_A2A_PATH` to change `/a2a` (see [Environment Variables](../reference/environment-variables.md#a2a)). Pipelines deployed or undeployed through the main server show up or disappear without a restart. In [durable mode](durable-execution.md#durable-mode), durable wrappers that implement a chat completion method are exposed too, and a task runs that method in the request.
+
+### Standalone A2A Server (Deprecated) {#start-the-a2a-server}
+
+`hayhooks a2a run` is deprecated in favor of `hayhooks run --with-a2a`, but remains available for backwards compatibility:
+
+```bash
+hayhooks a2a run
+```
+
+This starts a standalone A2A server on `HAYHOOKS_A2A_HOST:HAYHOOKS_A2A_PORT` (default: `localhost:1418`), deploying pipelines from `HAYHOOKS_PIPELINES_DIR` (or `--pipelines-dir`).
+
+### Configuration
+
+Environment variables for A2A:
+
+```bash
+HAYHOOKS_A2A_ENABLED=false          # Serve A2A from hayhooks run
+HAYHOOKS_A2A_PATH=/a2a              # Mount path on hayhooks run
+HAYHOOKS_A2A_EXTERNAL_URL=          # Public origin advertised in agent cards
+HAYHOOKS_A2A_V0_3_COMPAT=true       # Also accept A2A spec 0.3 requests
+HAYHOOKS_A2A_HOST=localhost         # Standalone A2A server host (deprecated)
+HAYHOOKS_A2A_PORT=1418              # Standalone A2A server port (deprecated)
+```
 
 ## Which pipelines are exposed
 

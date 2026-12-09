@@ -200,7 +200,8 @@ See [index coverage and retention](../deployment/durable-operations.md#execution
 
 Standalone `hayhooks mcp run` and `hayhooks a2a run` servers do not expose the
 dashboard trace API. Their separate process buffers are not visible from a
-dashboard connected to the main HTTP server.
+dashboard connected to the main HTTP server. Use `hayhooks run --with-mcp --with-a2a`
+to inspect REST, OpenAI, MCP, and A2A traces together.
 
 `--once` prints one JSON status snapshot without Textual; `--json` requires
 `--once`. Adding `--pipeline NAME` also includes that deployment's execution page.
@@ -211,7 +212,9 @@ updates; resuming refreshes the view.
 
 ### mcp run
 
-Start the MCP server:
+> Deprecated: use `hayhooks run --with-mcp` instead.
+
+Start the standalone MCP server:
 
 ```bash
 # Start MCP server
@@ -232,7 +235,9 @@ hayhooks mcp run --host 0.0.0.0 --port 1417
 
 ### a2a run
 
-Start the A2A server, exposing deployed pipelines as [A2A agents](a2a-support.md):
+> Deprecated: use `hayhooks run --with-a2a` instead.
+
+Start the standalone A2A server, exposing deployed pipelines as [A2A agents](a2a-support.md):
 
 ```bash
 # Start A2A server

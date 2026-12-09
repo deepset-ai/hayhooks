@@ -19,6 +19,7 @@ This page lists all maintained Hayhooks examples with detailed descriptions and 
 | Agent Codex (Client-Side Tools) | [openai-compatibility.md](../features/openai-compatibility.md) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/agent_codex) | Hybrid Responses API demo: server weather tool + Codex client-side tools (`exec_command`) |
 | Image Generation (File Response) | [file-response-support.md](../features/file-response-support.md) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/image_generation) | Returning binary files (images) from `run_api` |
 | Shared Code Between Wrappers | — | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/shared_code_between_wrappers) | Reusing code across wrappers |
+| Unified Support Agent (REST, Chat, MCP, A2A) | [MCP](../features/mcp-support.md#serve-from-the-main-server) · [A2A](../features/a2a-support.md#serve-from-the-main-server) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/support_agent) | One backend Agent with order/policy tools served across REST, terminal chat, MCP, and A2A on one port |
 
 ## End-to-end examples & patterns
 

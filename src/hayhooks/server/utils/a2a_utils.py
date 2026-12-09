@@ -516,8 +516,8 @@ def mount_a2a_app(
     pipeline_registry: PipelineRegistry,
     *,
     path: str = "/a2a",
-) -> None:
-    """Mount the dynamic A2A dispatcher onto *app* at *path*."""
+) -> bool:
+    """Mount the dynamic A2A dispatcher onto *app* at *path*. Returns True if mounted."""
     try:
         a2a_import.check()
     except ImportError:
@@ -525,7 +525,7 @@ def mount_a2a_app(
         if isinstance(pipeline_registry, ImmutablePipelineRegistry):
             raise PipelineModeError(msg) from None
         log.warning(msg)
-        return
+        return False
     sub_app = _build_a2a_app(
         # The external URL is the server's public origin, as for the standalone server
         base_url=f"{settings.a2a_external_url.rstrip('/')}{app.root_path}{path}" if settings.a2a_external_url else None,
@@ -535,3 +535,4 @@ def mount_a2a_app(
     )
     app.mount(path, sub_app, name="a2a")
     log.info("Mounted A2A server at '{}'", path)
+    return True
