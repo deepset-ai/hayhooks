@@ -200,7 +200,7 @@ def with_progress_spinner(description: str, operation: Callable[..., T], *args: 
 class ProgressFileReader:
     """File-like object wrapper that updates progress bar when read."""
 
-    def __init__(self, file_obj: io.IOBase, progress: Progress, task_id: TaskID, file_size: int) -> None:
+    def __init__(self, file_obj: io.BufferedIOBase, progress: Progress, task_id: TaskID, file_size: int) -> None:
         self.file_obj = file_obj
         self.progress = progress
         self.task_id = task_id
