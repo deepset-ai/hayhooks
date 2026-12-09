@@ -1,7 +1,10 @@
+import json
 import logging
 import sys
+from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import uvicorn
 
@@ -308,3 +311,64 @@ class TestMergeCustomElements:
 
         assert "overrides built-in element" in caplog.text
         assert (elements_dir / "Existing.jsx").read_text() == "new version"
+
+
+async def test_default_app_shows_agent_tool_events(mock_chainlit_modules, monkeypatch):
+    import importlib
+
+    class FakeStep:
+        def __init__(self, name, type):  # noqa: A002
+            self.name, self.input, self.output, self.is_error, self.closed = name, None, None, None, False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            self.closed = True
+
+    sys.modules["chainlit"].Step = FakeStep
+    monkeypatch.delitem(sys.modules, "hayhooks.server.chainlit_app.app", raising=False)
+    app = importlib.import_module("hayhooks.server.chainlit_app.app")
+
+    state = {"current_step": None, "tool_steps": {}}
+    for event in [
+        {"type": "hayhooks.tool_call", "data": {"call_id": "a", "name": "read_file", "arguments": '{"path": "x"}'}},
+        {"type": "hayhooks.tool_call", "data": {"call_id": "b", "name": "list_files", "arguments": "{}"}},
+    ]:
+        await app.handle_open_webui_event(event, state)
+    read_step = state["tool_steps"]["a"]
+    await app.handle_open_webui_event(
+        {"type": "hayhooks.tool_result", "data": {"call_id": "a", "result": "missing", "error": True}}, state
+    )
+
+    assert (read_step.name, read_step.input, read_step.output) == ("read_file", '{"path": "x"}', "missing")
+    assert read_step.is_error and read_step.closed
+    assert list(state["tool_steps"]) == ["b"]
+
+    opened = []
+    monkeypatch.setattr(sys.modules["chainlit"], "Step", lambda *a, **k: opened.append(FakeStep(*a, **k)) or opened[-1])
+
+    class DroppedStream:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            event = {"type": "hayhooks.tool_call", "data": {"call_id": "c", "name": "search", "arguments": "{}"}}
+            yield "data: " + json.dumps({"event": event})
+            raise httpx.ReadError("connection dropped")
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @asynccontextmanager
+        async def stream(self, *_args, **_kwargs):
+            yield DroppedStream()
+
+    monkeypatch.setattr(app.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(httpx.ReadError):
+        await app.stream_chat_completion("agent", [], MagicMock())
+    assert opened and all(step.closed for step in opened), "open tool steps close when the stream fails"

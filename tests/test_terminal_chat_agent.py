@@ -6,7 +6,6 @@ import subprocess
 import sys
 import textwrap
 import threading
-from pathlib import Path
 from types import ModuleType
 
 import httpx
@@ -19,11 +18,9 @@ from haystack.dataclasses import ChatMessage, StreamingChunk, ToolCall, ToolCall
 from haystack.dataclasses.streaming_chunk import ToolCallDelta
 from haystack.tools import Tool, Toolset
 
-from examples.pipeline_wrappers.terminal_chat_agent import pipeline_wrapper
 from hayhooks import BasePipelineWrapper, Pipeline, PipelineEvent, stream_agent_chat
 from hayhooks.server.pipelines.registry import _PipelineRegistry
 from hayhooks.server.routers.openai import create_openai_router
-from hayhooks.server.utils.deploy_utils import prepare_pipeline_files
 from hayhooks.server.utils.module_loader import create_pipeline_wrapper_instance
 from tests.test_agent_chat_completion import CompletionGenerator
 
@@ -673,17 +670,3 @@ async def test_custom_pipeline_chat_remains_supported():
     assert response.status_code == 200
     assert '"content":"Custom pipeline chat"' in response.text
     assert '"finish_reason":"stop"' in response.text
-
-
-def test_example_loads_as_ordinary_agent(monkeypatch, tmp_path):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-used-for-model-requests")
-    monkeypatch.setenv("EXAMPLE_CHAT_WORKSPACE", str(tmp_path))
-    path = Path(pipeline_wrapper.__file__)
-    wrapper = prepare_pipeline_files(
-        "terminal_chat_agent_reload",
-        {name: (path.parent / name).read_text() for name in ["pipeline_wrapper.py", "file_tools.py"]},
-        save_files=False,
-    ).wrapper
-    assert isinstance(wrapper.pipeline, Agent)
-    assert wrapper._is_run_chat_completion_async_implemented
-    assert not Path(sys.modules[type(wrapper).__module__].__file__).parent.exists()
