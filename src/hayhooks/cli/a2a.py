@@ -1,4 +1,5 @@
 import sys
+import warnings
 from typing import Annotated
 
 import typer
@@ -23,7 +24,7 @@ def run(  # noqa: PLR0913
     debug: Annotated[bool, typer.Option("--debug", help="If true, tracebacks should be returned on errors")] = False,
 ) -> None:
     """
-    Run the A2A server, exposing deployed pipelines as A2A agents.
+    Run the standalone A2A server (deprecated: use 'hayhooks run --with-a2a').
     """
     # Lazy imports of settings, logger and uvicorn
     import uvicorn
@@ -33,6 +34,10 @@ def run(  # noqa: PLR0913
     from hayhooks.server.utils.a2a_utils import a2a_import, create_a2a_app
     from hayhooks.server.utils.deploy_utils import deploy_pipelines
     from hayhooks.settings import settings
+
+    deprecation_msg = "'hayhooks a2a run' is deprecated; use 'hayhooks run --with-a2a' instead."
+    warnings.warn(deprecation_msg, DeprecationWarning, stacklevel=2)
+    log.warning(deprecation_msg)
 
     a2a_import.check()
 

@@ -68,7 +68,11 @@ async def status_all(request: Request) -> StatusResponse:
         durable_mode=state.durable_mode,
         durable=durable,
         deployments=_deployment_summaries(state, durable),
-        capabilities={"execution_enumeration": getattr(state, "monitoring_enabled", False)},
+        capabilities={
+            "execution_enumeration": getattr(state, "monitoring_enabled", False),
+            "mcp": bool(getattr(state, "mcp_enabled", False)),
+            "a2a": bool(getattr(state, "a2a_enabled", False)),
+        },
     )
 
 

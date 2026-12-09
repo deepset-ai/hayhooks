@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import find_dotenv, load_dotenv
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from hayhooks.server.logger import log
@@ -67,14 +67,32 @@ class AppSettings(BaseSettings):
     # Port for the MCP app
     mcp_port: int = 1417
 
+    # Serve MCP from the main `hayhooks run` server at mcp_path
+    mcp_enabled: bool = False
+    mcp_path: str = "/mcp"
+
     # Host for the A2A app
     a2a_host: str = "localhost"
 
     # Port for the A2A app
     a2a_port: int = 1418
 
-    # Base URL advertised in A2A agent cards (e.g. when behind a reverse proxy).
-    # When empty, defaults to http://{a2a_host}:{a2a_port}
+    # Serve A2A from the main `hayhooks run` server at a2a_path
+    a2a_enabled: bool = False
+    a2a_path: str = "/a2a"
+
+    @field_validator("mcp_path", "a2a_path")
+    @classmethod
+    def _validate_mount_path(cls, value: str) -> str:
+        normalized = value.rstrip("/")
+        if not normalized.startswith("/") or not normalized.strip("/"):
+            msg = f"Mount path must be a non-root path starting with '/': {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    # Public origin advertised in A2A agent cards (e.g. when behind a reverse proxy).
+    # The main server appends root_path and a2a_path; when empty, the standalone server
+    # advertises http://{a2a_host}:{a2a_port} and the main server uses each request's URL
     a2a_external_url: str = ""
 
     # Accept A2A spec 0.3 requests on the same endpoints (many clients and
