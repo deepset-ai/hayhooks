@@ -4,7 +4,9 @@ import contextvars
 import inspect
 import json
 import threading
+from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from enum import Enum, auto
 from queue import Empty, Queue
 from typing import Any, Literal, cast
 
@@ -22,14 +24,27 @@ from hayhooks.settings import settings
 # The thread continues running after this timeout - this just controls how long we block
 _THREAD_JOIN_TIMEOUT_SECONDS = 1.0
 
-# Timeout for queue polling - allows periodic checking of external event queue
+# Timeout for sync queue polling so external_event_queue is checked while waiting on a thread queue
 _QUEUE_POLL_TIMEOUT_SECONDS = 0.01
+
+
+class _StreamSentinel(Enum):
+    DONE = auto()
+    EXTERNAL_WAKE = auto()
+
+
+_ExternalEvent = StreamingChunk | PipelineEvent | str | dict[str, Any]
+
+_queue_shutdown_error = getattr(asyncio, "QueueShutDown", None)
+_QUEUE_SHUTDOWN_ERRORS: tuple[type[BaseException], ...] = (
+    (_queue_shutdown_error,) if isinstance(_queue_shutdown_error, type) else ()
+)
 
 _SYNC_STREAMING_QUEUE: contextvars.ContextVar[Queue[StreamingChunk | Exception | None]] = contextvars.ContextVar(
     "_hayhooks_sync_streaming_queue"
 )
-_ASYNC_STREAMING_QUEUE: contextvars.ContextVar[asyncio.Queue[StreamingChunk]] = contextvars.ContextVar(
-    "_hayhooks_async_streaming_queue"
+_ASYNC_STREAMING_QUEUE: contextvars.ContextVar[asyncio.Queue[StreamingChunk | _StreamSentinel]] = (
+    contextvars.ContextVar("_hayhooks_async_streaming_queue")
 )
 _ASYNC_STREAMING_LOOP: contextvars.ContextVar[asyncio.AbstractEventLoop] = contextvars.ContextVar(
     "_hayhooks_async_streaming_loop"
@@ -52,23 +67,16 @@ def _streaming_callback(chunk: StreamingChunk) -> None:
 
 
 async def _async_streaming_callback(chunk: StreamingChunk) -> None:
-    await _ASYNC_STREAMING_QUEUE.get().put(chunk)
-
-
-def _handle_hybrid_streaming_error(future: Any) -> None:
-    try:
-        if not future.cancelled():
-            future.result()
-    except Exception as e:
-        log.opt(exception=True).error("Error in hybrid streaming callback: {}", e)
+    _ASYNC_STREAMING_QUEUE.get().put_nowait(chunk)
 
 
 def _sync_to_async_streaming_callback(chunk: StreamingChunk) -> None:
-    future = asyncio.run_coroutine_threadsafe(
-        _ASYNC_STREAMING_QUEUE.get().put(chunk),
-        _ASYNC_STREAMING_LOOP.get(),
-    )
-    future.add_done_callback(_handle_hybrid_streaming_error)
+    loop = _ASYNC_STREAMING_LOOP.get()
+    queue = _ASYNC_STREAMING_QUEUE.get()
+    try:
+        loop.call_soon_threadsafe(queue.put_nowait, chunk)
+    except RuntimeError as e:
+        log.opt(exception=True).error("Error in hybrid streaming callback: {}", e)
 
 
 def is_streaming_component(component: Component) -> bool:
@@ -595,7 +603,7 @@ def _create_hybrid_streaming_callback(
     The callback reads its request-local queue and loop from ContextVars during execution.
 
     When ``force_sync_callbacks`` is True, always returns a sync callback that bridges to the
-    async queue via ``asyncio.run_coroutine_threadsafe``, regardless of component capabilities.
+    async queue via ``loop.call_soon_threadsafe``, regardless of component capabilities.
 
     Args:
         component: The component to check for async support
@@ -735,7 +743,7 @@ def _setup_hybrid_streaming_callbacks_for_pipeline(
 async def _execute_pipeline_async(
     pipeline: Pipeline | Agent,
     pipeline_run_args: dict[str, Any],
-    queue: asyncio.Queue[StreamingChunk],
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel],
     loop: asyncio.AbstractEventLoop,
     include_outputs_from: set[str] | None = None,
 ) -> asyncio.Task:
@@ -809,49 +817,121 @@ def _detach_pipeline_task(pipeline_task: asyncio.Task) -> None:
     pipeline_task.add_done_callback(_handle_shielded_pipeline_task_done)
 
 
-async def _stream_chunks_from_queue(
-    queue: asyncio.Queue[StreamingChunk],
-    pipeline_task: asyncio.Task,
-    external_event_queue: asyncio.Queue[StreamingChunk | PipelineEvent | str | dict[str, Any]] | None = None,
-) -> AsyncGenerator[StreamingChunk | PipelineEvent | str | dict[str, Any], None]:
-    """
-    Streams chunks from the queue while the pipeline is running.
-
-    Args:
-        queue: Queue containing streaming chunks
-        pipeline_task: The async task running the pipeline
-        external_event_queue: Optional external queue to merge with internal events
-
-    Yields:
-        StreamingChunk: Individual chunks from the pipeline
-        PipelineEvent: Events from external queue
-        str: String events from external queue
-        dict: Custom events from external queue
-    """
-    while not pipeline_task.done() or not queue.empty():
-        # Process items from external queue first (non-blocking)
-        if external_event_queue is not None:
-            while not external_event_queue.empty():
-                try:
-                    external_item = external_event_queue.get_nowait()
-                    yield external_item
-                except asyncio.QueueEmpty:
-                    break
-
+async def _forward_external_events(
+    external_event_queue: asyncio.Queue[_ExternalEvent],
+    pending_external: deque[_ExternalEvent],
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel],
+    need_next: asyncio.Event,
+) -> None:
+    while True:
+        await need_next.wait()
         try:
-            chunk = await asyncio.wait_for(queue.get(), timeout=_QUEUE_POLL_TIMEOUT_SECONDS)
-            yield chunk
-        except asyncio.TimeoutError:
-            # No chunk available - check if task failed (only when queue is empty to drain first)
-            if queue.empty():
-                _check_pipeline_task_exception(pipeline_task)
+            item = await external_event_queue.get()
+        except _QUEUE_SHUTDOWN_ERRORS:
+            return
+        need_next.clear()
+        pending_external.append(item)
+        queue.put_nowait(_StreamSentinel.EXTERNAL_WAKE)
+
+
+def _pop_external_nowait(
+    external_event_queue: asyncio.Queue[_ExternalEvent],
+    pending_external: deque[_ExternalEvent] | None = None,
+) -> Generator[_ExternalEvent, None, None]:
+    while True:
+        if pending_external:
+            yield pending_external.popleft()
             continue
-        except Exception as e:
-            log.opt(exception=True).error("Unexpected error in async streaming generator: {}", e)
+        if external_event_queue.empty():
+            return
+        try:
+            yield external_event_queue.get_nowait()
+        except (asyncio.QueueEmpty, *_QUEUE_SHUTDOWN_ERRORS):
+            return
+
+
+async def _cancel_bridge_task(bridge_task: asyncio.Task[None]) -> None:
+    bridge_task.cancel()
+    try:
+        await bridge_task
+    except asyncio.CancelledError:
+        current_task = asyncio.current_task()
+        cancelling = getattr(current_task, "cancelling", None)
+        if not bridge_task.cancelled() or (callable(cancelling) and cancelling() > 0):
             raise
 
-    # Final check for exception after draining queue
+
+async def _stream_single_queue(
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel],
+    pipeline_task: asyncio.Task,
+) -> AsyncGenerator[StreamingChunk, None]:
+    def _signal_done(_task: asyncio.Task) -> None:
+        queue.put_nowait(_StreamSentinel.DONE)
+
+    pipeline_task.add_done_callback(_signal_done)
+    try:
+        while True:
+            item = await queue.get()
+            if isinstance(item, _StreamSentinel):
+                break
+            yield item
+    finally:
+        pipeline_task.remove_done_callback(_signal_done)
+
     _check_pipeline_task_exception(pipeline_task)
+
+
+async def _stream_with_external_queue(
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel],
+    pipeline_task: asyncio.Task,
+    external_event_queue: asyncio.Queue[_ExternalEvent],
+) -> AsyncGenerator[_ExternalEvent, None]:
+    def _signal_done(_task: asyncio.Task) -> None:
+        queue.put_nowait(_StreamSentinel.DONE)
+
+    pipeline_task.add_done_callback(_signal_done)
+    pending_external: deque[_ExternalEvent] = deque()
+    need_next = asyncio.Event()
+    bridge_task: asyncio.Task[None] | None = None
+    try:
+        for external_item in _pop_external_nowait(external_event_queue):
+            yield external_item
+
+        bridge_task = asyncio.create_task(
+            _forward_external_events(external_event_queue, pending_external, queue, need_next)
+        )
+
+        while True:
+            for external_item in _pop_external_nowait(external_event_queue, pending_external):
+                yield external_item
+
+            need_next.set()
+            item = await queue.get()
+            need_next.clear()
+            if item is _StreamSentinel.EXTERNAL_WAKE:
+                continue
+            if item is _StreamSentinel.DONE:
+                break
+            yield item
+    finally:
+        pipeline_task.remove_done_callback(_signal_done)
+        if bridge_task is not None:
+            await _cancel_bridge_task(bridge_task)
+
+    for external_item in _pop_external_nowait(external_event_queue, pending_external):
+        yield external_item
+
+    _check_pipeline_task_exception(pipeline_task)
+
+
+def _stream_chunks_from_queue(
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel],
+    pipeline_task: asyncio.Task,
+    external_event_queue: asyncio.Queue[_ExternalEvent] | None = None,
+) -> AsyncGenerator[_ExternalEvent, None]:
+    if external_event_queue is None:
+        return _stream_single_queue(queue, pipeline_task)
+    return _stream_with_external_queue(queue, pipeline_task, external_event_queue)
 
 
 async def _cleanup_pipeline_async(pipeline_task: asyncio.Task, *, shield_pipeline_task: bool = False) -> None:
@@ -960,7 +1040,7 @@ def async_streaming_generator(  # noqa: PLR0913, C901
             all_streaming_components = find_all_streaming_components(pipeline)
     # else: Agent — run_async() natively accepts async callbacks, pure async path below.
 
-    queue: asyncio.Queue[StreamingChunk] = asyncio.Queue()
+    queue: asyncio.Queue[StreamingChunk | _StreamSentinel] = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
     if use_hybrid_mode:
@@ -979,19 +1059,22 @@ def async_streaming_generator(  # noqa: PLR0913, C901
         pipeline_task = await _execute_pipeline_async(pipeline, configured_args, queue, loop, include_outputs_from)
 
         try:
-            async for chunk in _stream_chunks_from_queue(queue, pipeline_task, external_event_queue):
-                # External events are yielded directly without processing
-                if not isinstance(chunk, StreamingChunk):
-                    yield chunk
-                    continue
+            async with contextlib.aclosing(
+                _stream_chunks_from_queue(queue, pipeline_task, external_event_queue)
+            ) as stream:
+                async for chunk in stream:
+                    # External events are yielded directly without processing
+                    if not isinstance(chunk, StreamingChunk):
+                        yield chunk
+                        continue
 
-                for result in _process_tool_call_start(chunk, on_tool_call_start):
-                    yield result
-                for result in _process_tool_call_end(chunk, on_tool_call_end):
-                    yield result
-                for result in _process_reasoning(chunk, on_reasoning):
-                    yield result
-                yield chunk
+                    for result in _process_tool_call_start(chunk, on_tool_call_start):
+                        yield result
+                    for result in _process_tool_call_end(chunk, on_tool_call_end):
+                        yield result
+                    for result in _process_reasoning(chunk, on_reasoning):
+                        yield result
+                    yield chunk
 
             await (asyncio.shield(pipeline_task) if shield_pipeline_task else pipeline_task)
             final_chunk = _process_pipeline_end(pipeline_task.result(), on_pipeline_end)
