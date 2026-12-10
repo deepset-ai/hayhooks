@@ -12,7 +12,7 @@ import secrets
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -92,6 +92,8 @@ class RuntimeConfig:
     operational_backoff_max_seconds: float = 5.0
     # Hand thread-backed work still running after the shutdown grace to another process.
     release_running_on_close: bool = False
+    # Rewrites the display chunks buffered since the last flush before they are written, e.g. to merge text deltas.
+    compact_chunks: Callable[[tuple[bytes, ...]], Sequence[bytes]] | None = None
 
     def __post_init__(self) -> None:
         values = (
@@ -754,6 +756,7 @@ class DurableDeployment:
                 self.config.operational_backoff_min_seconds,
                 self.config.operational_backoff_max_seconds,
             ),
+            compact=self.config.compact_chunks,
         )
         worker = cast(asyncio.Task[None], asyncio.current_task())
         self._claims[worker] = claim
