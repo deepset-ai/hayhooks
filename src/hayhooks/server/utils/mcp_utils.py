@@ -35,6 +35,7 @@ from hayhooks.server.tracing import (
 from hayhooks.server.utils.base_pipeline_wrapper import BasePipelineWrapper
 from hayhooks.server.utils.deploy_utils import (
     _execute_pipeline_run,
+    _redact_payload_for_logging,
     deploy_pipeline_files_async,
     deploy_pipelines,  # noqa: F401  (re-exported; historically lived in this module)
     undeploy_pipeline_async,
@@ -148,7 +149,7 @@ async def run_pipeline_as_tool(
             }
         ),
     ):
-        log.debug("Calling pipeline as tool '{}' with arguments: {}", name, arguments)
+        log.debug("Calling pipeline as tool '{}' with arguments: {}", name, _redact_payload_for_logging(arguments))
         pipeline_wrapper: BasePipelineWrapper | None = pipeline_registry.get(name)
 
         if not pipeline_wrapper:
@@ -235,7 +236,9 @@ _CORE_TOOL_HANDLERS: dict[str, _CoreToolHandler] = {
 async def _run_pipeline_tool(
     pipeline_registry: PipelineRegistry, name: str, arguments: dict[str, Any], span: Any
 ) -> list["TextContent"]:
-    log.debug("Attempting to run pipeline '{}' as MCP Tool with arguments: {}", name, arguments)
+    log.debug(
+        "Attempting to run pipeline '{}' as MCP Tool with arguments: {}", name, _redact_payload_for_logging(arguments)
+    )
     span.set_tag("hayhooks.pipeline.name", name)
 
     try:
