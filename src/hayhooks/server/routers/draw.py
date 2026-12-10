@@ -1,13 +1,30 @@
+import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi import Path as PathParam
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from hayhooks.server.utils.base_pipeline_wrapper import BasePipelineWrapper
 
 router = APIRouter()
+
+
+def _draw_to_temp_file(draw_fn: Callable[..., Any]) -> Path:
+    fd, fpath = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    temp_path = Path(fpath)
+    try:
+        draw_fn(path=temp_path)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return temp_path
 
 
 @router.get(
@@ -22,6 +39,7 @@ router = APIRouter()
     responses={
         200: {"content": {"image/png": {}}, "description": "A PNG visualization of the pipeline graph"},
         404: {"description": "Pipeline not found"},
+        501: {"description": "Pipeline does not support drawing"},
     },
 )
 async def draw(
@@ -36,6 +54,13 @@ async def draw(
     if not pipeline:
         raise HTTPException(status_code=404, detail=f"Pipeline '{pipeline_name}' not found")
 
-    _, fpath = tempfile.mkstemp(suffix=".png")
-    pipeline.draw(path=Path(fpath))
-    return FileResponse(fpath, media_type="image/png")
+    draw_fn = getattr(pipeline, "draw", None)
+    if not callable(draw_fn):
+        raise HTTPException(status_code=501, detail=f"Pipeline '{pipeline_name}' does not support drawing")
+
+    temp_path = await run_in_threadpool(_draw_to_temp_file, draw_fn)
+    return FileResponse(
+        temp_path,
+        media_type="image/png",
+        background=BackgroundTask(temp_path.unlink, missing_ok=True),
+    )
