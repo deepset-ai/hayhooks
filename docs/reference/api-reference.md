@@ -263,7 +263,8 @@ See [Monitoring API](../features/durable-execution.md#monitoring-api) and
 ### Pipeline diagrams
 
 `GET /draw/{pipeline_name}` returns a PNG for a deployed Haystack target that
-supports `draw()`. A missing target returns `404`.
+supports `draw()`. A missing target returns `404`, and a target that cannot be
+drawn returns `501`.
 
 ### OpenAI Compatibility
 

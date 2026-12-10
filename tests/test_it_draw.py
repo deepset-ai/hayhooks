@@ -200,3 +200,40 @@ def test_draw_returns_501_for_wrapper_with_none_pipeline(client, draw_pipeline):
         assert response.status_code == 501
     finally:
         registry.remove("none_pipeline_test")
+
+
+def test_draw_does_not_leak_temp_file_on_invalid_range_header(client, monkeypatch):
+    png_bytes = b"\x89PNG\r\n\x1a\nfakedata"
+    created: list[str] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created.append(path)
+        return fd, path
+
+    class DrawablePipeline:
+        def draw(self, path: Path) -> None:
+            Path(path).write_bytes(png_bytes)
+
+    class DrawableWrapper(BasePipelineWrapper):
+        def setup(self) -> None:
+            self.pipeline = DrawablePipeline()
+
+        def run_api(self, query: str) -> str:
+            return query
+
+    monkeypatch.setattr(tempfile, "mkstemp", tracking_mkstemp)
+    wrapper = DrawableWrapper()
+    wrapper.setup()
+    registry.add("range_draw_test", wrapper)
+    try:
+        response = client.get("/draw/range_draw_test", headers={"Range": "bytes=invalid"})
+        assert response.status_code == 200
+        assert response.content == png_bytes
+        assert len(created) == 1
+        assert not Path(created[0]).exists(), "temporary PNG file leaked on malformed Range header"
+    finally:
+        registry.remove("range_draw_test")
+        for fpath in created:
+            Path(fpath).unlink(missing_ok=True)

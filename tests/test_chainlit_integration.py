@@ -179,6 +179,37 @@ class TestMountChainlitApp:
                 if d.exists():
                     d.chmod(0o755)
 
+    def test_failed_mount_cleans_staged_dir_and_restores_env(self, tmp_path, monkeypatch):
+        import os
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        monkeypatch.setenv("CHAINLIT_APP_ROOT", "/original/root")
+        created_dirs: list[Path] = []
+        real_stage = chainlit_utils_mod._stage_default_chainlit_root
+
+        def tracking_stage() -> str:
+            staged = real_stage()
+            created_dirs.append(Path(staged))
+            return staged
+
+        monkeypatch.setattr(chainlit_utils_mod, "_stage_default_chainlit_root", tracking_stage)
+
+        failing_mount = MagicMock(side_effect=RuntimeError("mount exploded"))
+        fake_chainlit = MagicMock()
+        fake_chainlit_utils = MagicMock(mount_chainlit=failing_mount)
+        monkeypatch.setitem(sys.modules, "chainlit", fake_chainlit)
+        monkeypatch.setitem(sys.modules, "chainlit.utils", fake_chainlit_utils)
+        monkeypatch.delitem(sys.modules, "chainlit.config", raising=False)
+
+        with pytest.raises(RuntimeError, match="mount exploded"):
+            mount_chainlit_app(FastAPI(), path="/chat")
+
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+        assert os.environ["CHAINLIT_APP_ROOT"] == "/original/root"
+
 
 class TestCreateAppWithUI:
     def test_ui_not_mounted_by_default(self, monkeypatch):

@@ -121,6 +121,24 @@ def _stage_default_chainlit_root() -> str:
     return str(staged_root)
 
 
+def _active_staged_chainlit_root() -> str | None:
+    config_mod = sys.modules.get("chainlit.config")
+    active_root = getattr(config_mod, "APP_ROOT", None) if config_mod is not None else None
+    if not isinstance(active_root, str | os.PathLike):
+        return None
+    root_path = Path(active_root)
+    if root_path.is_dir() and root_path.resolve() != DEFAULT_CHAINLIT_APP_DIR.resolve():
+        return str(root_path)
+    return None
+
+
+def _restore_chainlit_root_env(previous_root: str | None) -> None:
+    if previous_root is None:
+        os.environ.pop("CHAINLIT_APP_ROOT", None)
+    else:
+        os.environ["CHAINLIT_APP_ROOT"] = previous_root
+
+
 def mount_chainlit_app(
     app,
     target: str | Path | None = None,
@@ -156,33 +174,45 @@ def mount_chainlit_app(
         raise FileNotFoundError(msg)
 
     is_default_app = target_path.parent.resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve()
-    if is_default_app:
-        app_root = _stage_default_chainlit_root()
-    else:
-        app_root = str(target_path.parent)
-        _seed_public_assets(app_root)
-
-    _merge_custom_elements(app_root)
-
-    current_root = os.environ.get("CHAINLIT_APP_ROOT", "")
-    if current_root != app_root:
-        os.environ["CHAINLIT_APP_ROOT"] = app_root
-        log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
-
+    previous_root = os.environ.get("CHAINLIT_APP_ROOT")
+    created_staged_root: str | None = None
     try:
-        from chainlit.utils import mount_chainlit  # ty: ignore[import-not-found]
-    except ImportError as e:
-        msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
-        raise ImportError(msg) from e
+        if is_default_app:
+            existing_root = _active_staged_chainlit_root()
+            if existing_root is not None:
+                app_root = existing_root
+            else:
+                created_staged_root = _stage_default_chainlit_root()
+                app_root = created_staged_root
+        else:
+            app_root = str(target_path.parent)
+            _seed_public_assets(app_root)
 
-    target_str = str(target_path)
-    log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target_str)
+        _merge_custom_elements(app_root)
 
-    public_dir = Path(app_root) / "public"
-    if public_dir.exists() and public_dir.is_dir():
-        app.mount("/public", StaticFiles(directory=str(public_dir)), name="chainlit_public")
-        log.debug("Mounted Chainlit public directory at '/public'")
+        if os.environ.get("CHAINLIT_APP_ROOT", "") != app_root:
+            os.environ["CHAINLIT_APP_ROOT"] = app_root
+            log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
 
-    mount_chainlit(app=app, target=target_str, path=path)
+        try:
+            from chainlit.utils import mount_chainlit  # ty: ignore[import-not-found]
+        except ImportError as e:
+            msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
+            raise ImportError(msg) from e
+
+        target_str = str(target_path)
+        log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target_str)
+
+        public_dir = Path(app_root) / "public"
+        if public_dir.exists() and public_dir.is_dir():
+            app.mount("/public", StaticFiles(directory=str(public_dir)), name="chainlit_public")
+            log.debug("Mounted Chainlit public directory at '/public'")
+
+        mount_chainlit(app=app, target=target_str, path=path)
+    except BaseException:
+        _restore_chainlit_root_env(previous_root)
+        if created_staged_root is not None:
+            shutil.rmtree(created_staged_root, ignore_errors=True)
+        raise
 
     log.success("Chainlit UI available at {}{}", settings.chainlit_base_url, path)
