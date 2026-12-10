@@ -156,7 +156,7 @@ async def run_pipeline_as_tool(
             raise ValueError(msg)
 
         metadata = pipeline_registry.get_metadata(name) or {}
-        if metadata.get("skip_mcp"):
+        if metadata.get("skip_mcp") or getattr(pipeline_wrapper, "skip_mcp", False):
             msg = f"Pipeline '{name}' is not exposed via MCP"
             raise ValueError(msg)
 

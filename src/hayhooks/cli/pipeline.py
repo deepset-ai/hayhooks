@@ -122,7 +122,7 @@ def deploy_files(
             raise typer.Abort()
 
         if name is None:
-            name = pipeline_dir.stem
+            name = pipeline_dir.resolve().name
 
         payload = {"name": name, "files": files_dict, "save_files": not skip_saving_files, "overwrite": overwrite}
         _deploy_with_progress(ctx=ctx, name=name, endpoint="deploy_files", payload=payload)

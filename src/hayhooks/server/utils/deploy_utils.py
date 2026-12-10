@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from functools import wraps
 from pathlib import Path
 from typing import Any, cast
@@ -386,7 +386,7 @@ def _payload_key_is_sensitive(key: str) -> bool:
 
 
 def _redact_payload_for_logging(value: Any) -> Any:
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {
             key: "[redacted]" if _payload_key_is_sensitive(str(key)) else _redact_payload_for_logging(item)
             for key, item in value.items()
@@ -446,7 +446,7 @@ def _build_payload_value_tags(payload: dict[str, Any]) -> list[str]:
             if _payload_key_is_sensitive(key):
                 tags.append(f"{key}=[redacted]")
             else:
-                tags.append(f"{key}={_payload_value_to_trace_text(value)}")
+                tags.append(f"{key}={_payload_value_to_trace_text(_redact_payload_for_logging(value))}")
         else:
             tags.append(f"{key}={_payload_value_to_safe_text(value)}")
     return tags

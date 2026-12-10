@@ -193,6 +193,10 @@ class _LiveBufferSpanProxy(Span):
         return getattr(self._delegate, name)
 
 
+def _unwrap_span(span: Span | None) -> Span | None:
+    return span._delegate if isinstance(span, _LiveBufferSpanProxy) else span
+
+
 @contextmanager
 def _mirror_trace_context(
     *,
@@ -268,11 +272,12 @@ class _LiveBufferProxyTracer(Tracer):
         parent_span: Span | None = None,
     ) -> Generator[Span, None, None]:
         span_tags = dict(tags or {})
+        delegate_parent = _unwrap_span(parent_span)
         with _mirror_trace_context(
             operation_name=operation_name,
             tags=span_tags,
-            parent_span=parent_span,
-            trace_context=self._delegate.trace(operation_name, tags=span_tags, parent_span=parent_span),
+            parent_span=delegate_parent,
+            trace_context=self._delegate.trace(operation_name, tags=span_tags, parent_span=delegate_parent),
             current_parent_span=self._delegate.current_span,
         ) as span:
             yield span
@@ -292,11 +297,12 @@ class _LiveBufferNullTracer(NullTracer):
         parent_span: Span | None = None,
     ) -> Generator[Span, None, None]:
         span_tags = dict(tags or {})
+        delegate_parent = _unwrap_span(parent_span)
         with _mirror_trace_context(
             operation_name=operation_name,
             tags=span_tags,
-            parent_span=parent_span,
-            trace_context=super().trace(operation_name, tags=span_tags, parent_span=parent_span),
+            parent_span=delegate_parent,
+            trace_context=super().trace(operation_name, tags=span_tags, parent_span=delegate_parent),
             current_parent_span=super().current_span,
         ) as span:
             yield span

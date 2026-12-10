@@ -1,4 +1,3 @@
-import os
 import socket
 import sys
 from collections.abc import AsyncGenerator
@@ -9,13 +8,6 @@ from functools import lru_cache
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-
-# Set CHAINLIT_APP_ROOT before any Chainlit imports (must be done before import)
-# ruff: noqa: E402
-
-_chainlit_app_dir = Path(__file__).parent / "chainlit_app"
-if _chainlit_app_dir.exists():
-    os.environ.setdefault("CHAINLIT_APP_ROOT", str(_chainlit_app_dir))
 
 from fastapi import FastAPI
 from fastapi.concurrency import asynccontextmanager

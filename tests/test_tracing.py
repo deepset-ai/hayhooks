@@ -740,6 +740,29 @@ def test_live_trace_buffer_captures_dynamic_span_tags(recording_tracer, monkeypa
     assert root_tags["hayhooks.openai.execution_mode"] == "async"
     assert trace_tags["hayhooks.custom.tag"] == "hello"
     assert "hayhooks.content.secret" not in trace_tags
+    assert recording_tracer.spans[0].tags["hayhooks.pipeline.name"] == "demo-agent"
+    assert recording_tracer.spans[0].tags["hayhooks.openai.execution_mode"] == "async"
+    assert recording_tracer.spans[0].tags["hayhooks.custom.tag"] == "hello"
+
+
+def test_live_buffer_proxy_tracer_unwraps_parent_span_for_delegate(recording_tracer, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    clear_live_traces()
+    monkeypatch.setattr(settings, "tracing_include_haystack_spans", True)
+    configure_tracing()
+
+    with haystack_tracer.trace("outer") as outer_span:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def run_child() -> None:
+                with haystack_tracer.trace("inner", parent_span=outer_span):
+                    pass
+
+            pool.submit(run_child).result()
+
+    outer_recorded = next(s for s in recording_tracer.spans if s.operation_name == "outer")
+    inner_recorded = next(s for s in recording_tracer.spans if s.operation_name == "inner")
+    assert inner_recorded.parent_span_id == outer_recorded.span_id
 
 
 def test_live_trace_buffer_captures_content_tags_when_enabled(recording_tracer, monkeypatch):

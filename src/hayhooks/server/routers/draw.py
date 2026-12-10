@@ -33,7 +33,8 @@ def _draw_to_temp_file(draw_fn: Callable[..., Any]) -> Path:
     operation_id="pipeline_draw",
     summary="Generate a pipeline diagram",
     description=(
-        "Returns a PNG image visualization of the specified pipeline. Returns 404 if the pipeline doesn't exist."
+        "Returns a PNG image visualization of the specified pipeline. Returns 404 if the pipeline doesn't exist "
+        "or 501 if it does not support drawing."
     ),
     response_class=FileResponse,
     responses={
@@ -48,11 +49,11 @@ async def draw(
 ) -> FileResponse:
     pipeline = request.app.state.pipeline_registry.get(pipeline_name)
 
+    if pipeline is None:
+        raise HTTPException(status_code=404, detail=f"Pipeline '{pipeline_name}' not found")
+
     if isinstance(pipeline, BasePipelineWrapper):
         pipeline = pipeline.pipeline
-
-    if not pipeline:
-        raise HTTPException(status_code=404, detail=f"Pipeline '{pipeline_name}' not found")
 
     draw_fn = getattr(pipeline, "draw", None)
     if not callable(draw_fn):

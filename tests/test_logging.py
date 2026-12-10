@@ -60,6 +60,7 @@ class PipelineWrapper(BasePipelineWrapper):
         log.remove(sink_id)
 
     assert response.status_code == 200
+    assert response.json() == {"result": "hello:13:3"}
     assert logged_params == [
         {
             "query": "hello",
@@ -67,3 +68,37 @@ class PipelineWrapper(BasePipelineWrapper):
             "metadata": {"auth_token": "[redacted]", "nested": [{"password": "[redacted]"}], "safe": "ok"},
         }
     ]
+
+
+def test_run_endpoint_redacts_nested_sensitive_keys_in_trace_tags(client, deploy_files, monkeypatch):
+    from hayhooks.server.utils.live_trace_buffer import clear_live_traces, get_recent_traces
+    from hayhooks.settings import settings
+
+    registry.clear()
+    clear_live_traces()
+    monkeypatch.setattr(settings, "tracing_include_payload_values", True)
+    wrapper_code = """
+from hayhooks import BasePipelineWrapper
+
+
+class PipelineWrapper(BasePipelineWrapper):
+    def setup(self) -> None:
+        self.pipeline = None
+
+    def run_api(self, metadata: dict) -> str:
+        return "ok"
+"""
+    response = deploy_files(client, pipeline_name="redact_trace", pipeline_files={"pipeline_wrapper.py": wrapper_code})
+    assert response.status_code == 200
+
+    response = client.post(
+        "/redact_trace/run",
+        json={"metadata": {"auth_token": "tok-secret", "safe": "ok"}},
+    )
+    assert response.status_code == 200
+
+    traces = get_recent_traces(limit=10)
+    run_trace = next(t for t in traces if t["entrypoint"] == "redact_trace")
+    payload_tag = next(tag["value"] for tag in run_trace["tags"] if tag["key"] == "hayhooks.payload.values")
+    assert "tok-secret" not in payload_tag
+    assert "[redacted]" in payload_tag

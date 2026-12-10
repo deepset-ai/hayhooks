@@ -52,7 +52,8 @@ def run(  # noqa: PLR0913
     settings.mcp_host = host
     settings.mcp_port = port
     settings.pipelines_dir = pipelines_dir
-    settings.show_tracebacks = debug
+    if debug:
+        settings.show_tracebacks = True
 
     if additional_python_path:
         settings.additional_python_path = additional_python_path

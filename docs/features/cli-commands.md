@@ -284,7 +284,7 @@ hayhooks pipeline deploy-files -n my_pipeline --skip-saving-files ./path/to/pipe
 
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
-| `--name` | `-n` | Pipeline name | Required |
+| `--name` | `-n` | Pipeline name | Directory name |
 | `--overwrite` | `-o` | Overwrite existing pipeline | `false` |
 | `--skip-saving-files` | | Don't save files to server | `false` |
 

@@ -1,5 +1,4 @@
 import asyncio
-import errno
 import os
 import tempfile
 from pathlib import Path
@@ -56,6 +55,20 @@ def test_draw_pipeline_wrapper(client, deploy_pipeline, draw_pipeline):
 def test_draw_closes_fd_cleans_temp_file_and_runs_in_threadpool(client, draw_pipeline, monkeypatch):
     png_bytes = b"\x89PNG\r\n\x1a\nfakedata"
     ran_on_event_loop: list[bool] = []
+    closed_fds: list[int] = []
+    closed_before_draw: list[bool] = []
+    created: list[tuple[int, str]] = []
+    real_mkstemp = tempfile.mkstemp
+    real_close = os.close
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created.append((fd, path))
+        return fd, path
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
 
     class DrawablePipeline:
         def draw(self, path: Path) -> None:
@@ -64,6 +77,7 @@ def test_draw_closes_fd_cleans_temp_file_and_runs_in_threadpool(client, draw_pip
                 ran_on_event_loop.append(True)
             except RuntimeError:
                 ran_on_event_loop.append(False)
+            closed_before_draw.append(bool(created) and created[0][0] in closed_fds)
             Path(path).write_bytes(png_bytes)
 
     class DrawableWrapper(BasePipelineWrapper):
@@ -73,15 +87,8 @@ def test_draw_closes_fd_cleans_temp_file_and_runs_in_threadpool(client, draw_pip
         def run_api(self, query: str) -> str:
             return query
 
-    created: list[tuple[int, str]] = []
-    real_mkstemp = tempfile.mkstemp
-
-    def tracking_mkstemp(*args, **kwargs):
-        fd, path = real_mkstemp(*args, **kwargs)
-        created.append((fd, path))
-        return fd, path
-
     monkeypatch.setattr(tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(os, "close", tracking_close)
 
     wrapper = DrawableWrapper()
     wrapper.setup()
@@ -94,17 +101,17 @@ def test_draw_closes_fd_cleans_temp_file_and_runs_in_threadpool(client, draw_pip
         assert len(created) == 1
         fd, fpath = created[0]
         assert not Path(fpath).exists(), "temporary PNG file was leaked on disk"
-        with pytest.raises(OSError) as exc_info:
-            os.fstat(fd)
-        assert exc_info.value.errno == errno.EBADF
+        assert fd in closed_fds
+        assert closed_before_draw == [True]
         assert ran_on_event_loop == [False]
     finally:
         registry.remove("drawable_test")
         for fd, fpath in created:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd not in closed_fds:
+                try:
+                    real_close(fd)
+                except OSError:
+                    pass
             Path(fpath).unlink(missing_ok=True)
 
 
@@ -122,14 +129,21 @@ def test_draw_cleans_temp_file_when_drawing_fails(client, draw_pipeline, monkeyp
             return query
 
     created: list[tuple[int, str]] = []
+    closed_fds: list[int] = []
     real_mkstemp = tempfile.mkstemp
+    real_close = os.close
 
     def tracking_mkstemp(*args, **kwargs):
         fd, path = real_mkstemp(*args, **kwargs)
         created.append((fd, path))
         return fd, path
 
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
     monkeypatch.setattr(tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(os, "close", tracking_close)
 
     wrapper = FailingWrapper()
     wrapper.setup()
@@ -140,16 +154,15 @@ def test_draw_cleans_temp_file_when_drawing_fails(client, draw_pipeline, monkeyp
         assert len(created) == 1
         fd, fpath = created[0]
         assert not Path(fpath).exists(), "temporary PNG file leaked after draw failure"
-        with pytest.raises(OSError) as exc_info:
-            os.fstat(fd)
-        assert exc_info.value.errno == errno.EBADF
+        assert fd in closed_fds
     finally:
         registry.remove("failing_drawable_test")
         for fd, fpath in created:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd not in closed_fds:
+                try:
+                    real_close(fd)
+                except OSError:
+                    pass
             Path(fpath).unlink(missing_ok=True)
 
 
@@ -169,3 +182,21 @@ def test_draw_returns_501_for_non_drawable_pipeline(client, draw_pipeline):
         assert response.status_code == 501
     finally:
         registry.remove("non_drawable_test")
+
+
+def test_draw_returns_501_for_wrapper_with_none_pipeline(client, draw_pipeline):
+    class CustomAgentWrapper(BasePipelineWrapper):
+        def setup(self) -> None:
+            self.pipeline = None
+
+        def run_api(self, query: str) -> str:
+            return query
+
+    wrapper = CustomAgentWrapper()
+    wrapper.setup()
+    registry.add("none_pipeline_test", wrapper)
+    try:
+        response = draw_pipeline(client, "none_pipeline_test")
+        assert response.status_code == 501
+    finally:
+        registry.remove("none_pipeline_test")

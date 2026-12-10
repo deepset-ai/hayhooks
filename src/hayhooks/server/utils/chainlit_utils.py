@@ -7,8 +7,10 @@ a chat interface.
 """
 
 import atexit
+import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -29,11 +31,11 @@ def is_chainlit_available() -> bool:
     Returns:
         bool: True if Chainlit is installed, False otherwise.
     """
+    if "chainlit" in sys.modules:
+        return sys.modules["chainlit"] is not None
     try:
-        import chainlit  # noqa: F401  # ty: ignore[import-not-found]
-
-        return True
-    except ImportError:
+        return importlib.util.find_spec("chainlit") is not None
+    except (ImportError, ValueError):
         return False
 
 
@@ -83,7 +85,7 @@ def _merge_custom_elements(app_root: str) -> None:
         log.warning("HAYHOOKS_CHAINLIT_CUSTOM_ELEMENTS_DIR '{}' is not a directory, skipping", custom_dir)
         return
 
-    jsx_files = list(custom_dir.glob("*.jsx"))
+    jsx_files = [f for f in custom_dir.glob("*.jsx") if f.is_file()]
     if not jsx_files:
         log.warning("No .jsx files found in '{}'", custom_dir)
         return
@@ -95,18 +97,8 @@ def _merge_custom_elements(app_root: str) -> None:
         dest = elements_dir / jsx_file.name
         if dest.exists():
             log.warning("Custom element '{}' overrides built-in element", jsx_file.name)
-        shutil.copy2(jsx_file, dest)
+        shutil.copyfile(jsx_file, dest)
         log.info("Loaded custom Chainlit element: {}", jsx_file.stem)
-
-
-def _custom_element_files() -> list[Path]:
-    custom_dir_str = settings.chainlit_custom_elements_dir
-    if not custom_dir_str:
-        return []
-    custom_dir = Path(custom_dir_str).resolve()
-    if not custom_dir.is_dir():
-        return []
-    return list(custom_dir.glob("*.jsx"))
 
 
 def _copy_tree_writable(src: Path, dst: Path) -> None:
@@ -154,43 +146,43 @@ def mount_chainlit_app(
         >>> app = FastAPI()
         >>> mount_chainlit_app(app, path="/chat")
     """
-    try:
-        from chainlit.utils import mount_chainlit  # ty: ignore[import-not-found]
-    except ImportError as e:
+    if not is_chainlit_available():
         msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
-        raise ImportError(msg) from e
+        raise ImportError(msg)
 
-    using_default_app = target is None
-    if using_default_app:
-        target = str(DEFAULT_CHAINLIT_APP)
-        app_root = _stage_default_chainlit_root() if _custom_element_files() else str(DEFAULT_CHAINLIT_APP_DIR)
-    else:
-        target = str(target)
-        app_root = str(Path(target).parent)
-
-    target_path = Path(target)
+    target_path = DEFAULT_CHAINLIT_APP if target is None else Path(target)
     if not target_path.exists():
-        msg = f"Chainlit app file not found: {target}"
+        msg = f"Chainlit app file not found: {target_path}"
         raise FileNotFoundError(msg)
+
+    is_default_app = target_path.parent.resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve()
+    if is_default_app:
+        app_root = _stage_default_chainlit_root()
+    else:
+        app_root = str(target_path.parent)
+        _seed_public_assets(app_root)
+
+    _merge_custom_elements(app_root)
 
     current_root = os.environ.get("CHAINLIT_APP_ROOT", "")
     if current_root != app_root:
         os.environ["CHAINLIT_APP_ROOT"] = app_root
         log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
 
-    if not using_default_app:
-        _seed_public_assets(app_root)
+    try:
+        from chainlit.utils import mount_chainlit  # ty: ignore[import-not-found]
+    except ImportError as e:
+        msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
+        raise ImportError(msg) from e
 
-    _merge_custom_elements(app_root)
+    target_str = str(target_path)
+    log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target_str)
 
-    log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target)
-
-    # Mount the public directory as static files for theme, logos, etc.
     public_dir = Path(app_root) / "public"
     if public_dir.exists() and public_dir.is_dir():
         app.mount("/public", StaticFiles(directory=str(public_dir)), name="chainlit_public")
         log.debug("Mounted Chainlit public directory at '/public'")
 
-    mount_chainlit(app=app, target=target, path=path)
+    mount_chainlit(app=app, target=target_str, path=path)
 
     log.success("Chainlit UI available at {}{}", settings.chainlit_base_url, path)
