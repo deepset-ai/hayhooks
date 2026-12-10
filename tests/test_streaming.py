@@ -835,6 +835,29 @@ async def test_async_streaming_external_queue_yields_during_idle_wait():
     assert remaining[0].content == "after_wait"
 
 
+@component
+class _AnnouncesFromWorkerThreadThenBlocks:
+    def __init__(self, queue: asyncio.Queue[Any]) -> None:
+        self._queue = queue
+
+    @component.output_types(result=str)
+    def run(self, streaming_callback: Any | None = None) -> dict[str, str]:
+        time.sleep(0.2)
+        self._queue.put_nowait({"type": "approval_request"})
+        time.sleep(1.0)
+        return {"result": "ok"}
+
+
+async def test_async_streaming_external_event_from_a_worker_thread_arrives_while_the_pipeline_blocks():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+    pipe = AsyncPipeline()
+    pipe.add_component("strategy", _AnnouncesFromWorkerThreadThenBlocks(external_queue))
+    gen = async_streaming_generator(pipe, external_event_queue=external_queue, allow_sync_streaming_callbacks=True)
+
+    assert await asyncio.wait_for(anext(gen), timeout=0.8) == {"type": "approval_request"}
+    assert [item async for item in gen] == []
+
+
 @pytest.mark.parametrize("shield_pipeline_task", [False, True], ids=["cancel", "shield"])
 async def test_async_streaming_external_queue_early_close_stops_draining(blocking_mock_agent, shield_pipeline_task):
     mock_agent, release, cancelled, completed = blocking_mock_agent
@@ -1004,8 +1027,7 @@ async def test_async_streaming_external_queue_preserves_backpressure():
     await bounded_queue.put({"step": 1})
     await asyncio.sleep(0)
     await asyncio.sleep(0)
-    # At most one in-flight item may sit in pending_external if bridge was waiting, so putting two
-    # more items without consuming must hit QueueFull.
+    # The paused stream takes nothing more, so two more items without consuming must hit QueueFull.
     with pytest.raises(asyncio.QueueFull):
         bounded_queue.put_nowait({"step": 2})
         bounded_queue.put_nowait({"step": 3})
