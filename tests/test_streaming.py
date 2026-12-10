@@ -770,6 +770,31 @@ class _AsyncCallbackTestComponent:
         return await self._handler(streaming_callback)
 
 
+async def test_async_streaming_chunk_from_a_tool_thread_arrives_while_the_tool_blocks():
+    # ToolInvoker.run_async with streaming passthrough runs tools in a thread pool under a copied context.
+    def tool(streaming_callback: Any) -> None:
+        time.sleep(0.2)
+        asyncio.run(streaming_callback(StreamingChunk(content="from_tool", index=0)))
+        time.sleep(1.0)
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        context = contextvars.copy_context()
+        await asyncio.get_running_loop().run_in_executor(None, context.run, tool, streaming_callback)
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+    gen = async_streaming_generator(pipe)
+
+    started = time.monotonic()
+    # A short wait_for timeout would itself wake the loop, so time the delivery instead.
+    first = await asyncio.wait_for(anext(gen), timeout=5)
+    assert time.monotonic() - started < 0.6
+    assert isinstance(first, StreamingChunk)
+    assert first.content == "from_tool"
+    assert [item async for item in gen] == []
+
+
 async def test_async_streaming_external_queue_drains_trailing_events():
     external_queue: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -854,7 +879,9 @@ async def test_async_streaming_external_event_from_a_worker_thread_arrives_while
     pipe.add_component("strategy", _AnnouncesFromWorkerThreadThenBlocks(external_queue))
     gen = async_streaming_generator(pipe, external_event_queue=external_queue, allow_sync_streaming_callbacks=True)
 
-    assert await asyncio.wait_for(anext(gen), timeout=0.8) == {"type": "approval_request"}
+    started = time.monotonic()
+    assert await asyncio.wait_for(anext(gen), timeout=5) == {"type": "approval_request"}
+    assert time.monotonic() - started < 0.6
     assert [item async for item in gen] == []
 
 

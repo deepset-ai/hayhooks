@@ -65,7 +65,12 @@ def _streaming_callback(chunk: StreamingChunk) -> None:
 
 
 async def _async_streaming_callback(chunk: StreamingChunk) -> None:
-    _ASYNC_STREAMING_QUEUE.get().put_nowait(chunk)
+    queue, loop = _ASYNC_STREAMING_QUEUE.get(), _ASYNC_STREAMING_LOOP.get()
+    if asyncio.get_running_loop() is loop:
+        queue.put_nowait(chunk)
+    else:
+        # A tool thread (ToolInvoker streaming passthrough) may await this on its own loop.
+        loop.call_soon_threadsafe(queue.put_nowait, chunk)
 
 
 def _sync_to_async_streaming_callback(chunk: StreamingChunk) -> None:
