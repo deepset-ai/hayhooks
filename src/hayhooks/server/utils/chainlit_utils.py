@@ -63,7 +63,7 @@ def _seed_public_assets(app_root: str) -> None:
         dest = target_public / src_file.name
         if dest.exists():
             continue
-        shutil.copy2(src_file, dest)
+        shutil.copyfile(src_file, dest)
         log.debug("Seeded default asset: {}", src_file.name)
 
 

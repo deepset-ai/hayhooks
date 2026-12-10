@@ -396,7 +396,7 @@ def test_mcp_run_debug_and_short_pipelines_dir_flag(monkeypatch):
     assert settings.show_tracebacks is True
 
 
-def test_deploy_files_defaults_name_to_directory_stem(monkeypatch, tmp_path):
+def test_deploy_files_defaults_name_to_directory_name(monkeypatch, tmp_path):
     from hayhooks.cli import pipeline as pipeline_cli
 
     pipeline_dir = tmp_path / "my_wrapper_dir"

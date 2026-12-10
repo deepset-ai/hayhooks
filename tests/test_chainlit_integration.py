@@ -108,6 +108,7 @@ class TestMountChainlitApp:
         self, tmp_path, monkeypatch
     ):
         import builtins
+        import importlib.util
         import os
         import shutil
         from pathlib import Path
@@ -127,6 +128,13 @@ class TestMountChainlitApp:
         monkeypatch.delitem(sys.modules, "chainlit", raising=False)
         monkeypatch.delitem(sys.modules, "chainlit.utils", raising=False)
 
+        real_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *args, **kwargs: MagicMock() if name == "chainlit" else real_find_spec(name, *args, **kwargs),
+        )
+
         observed_root_at_import: list[str | None] = []
         mock_mount = MagicMock()
         real_import = builtins.__import__
@@ -136,7 +144,7 @@ class TestMountChainlitApp:
                 observed_root_at_import.append(os.environ.get("CHAINLIT_APP_ROOT"))
                 fake_mod = MagicMock()
                 fake_mod.mount_chainlit = mock_mount
-                sys.modules[name] = fake_mod
+                monkeypatch.setitem(sys.modules, name, fake_mod)
                 return fake_mod
             return real_import(name, globals, locals, fromlist, level)
 
