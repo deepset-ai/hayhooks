@@ -715,3 +715,43 @@ def test_shared_capture_records_operation_outcomes_once(recording_tracer, monkey
         assert tags["hayhooks.http.status_code"] == "404"
     if outcome == "checkpoint":
         assert tags["hayhooks.checkpoint"] == "true"
+
+
+@pytest.mark.parametrize("mirror", [False, True], ids=["operation-capture", "tracer-capture"])
+def test_live_trace_buffer_captures_dynamic_span_tags(recording_tracer, monkeypatch, mirror):
+    clear_live_traces()
+    monkeypatch.setattr(settings, "tracing_include_haystack_spans", mirror)
+    if mirror:
+        configure_tracing()
+
+    with trace_operation(SPAN_OPENAI_RUN, tags={"hayhooks.transport": "openai"}) as span:
+        span.set_tag("hayhooks.pipeline.name", "demo-agent")
+        span.set_tag("hayhooks.openai.execution_mode", "async")
+        span.set_tags({"hayhooks.custom.tag": "hello"})
+        span.set_content_tag("hayhooks.content.secret", "hidden-by-default")
+
+    traces = get_recent_traces(limit=10)
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace["entrypoint"] == "demo-agent"
+    root_tags = {tag["key"]: tag["value"] for tag in trace["root_span"]["tags"]}
+    trace_tags = {tag["key"]: tag["value"] for tag in trace["tags"]}
+    assert root_tags["hayhooks.pipeline.name"] == "demo-agent"
+    assert root_tags["hayhooks.openai.execution_mode"] == "async"
+    assert trace_tags["hayhooks.custom.tag"] == "hello"
+    assert "hayhooks.content.secret" not in trace_tags
+
+
+def test_live_trace_buffer_captures_content_tags_when_enabled(recording_tracer, monkeypatch):
+    clear_live_traces()
+    monkeypatch.setattr(settings, "tracing_include_haystack_spans", True)
+    monkeypatch.setattr(haystack_tracer, "is_content_tracing_enabled", True)
+    configure_tracing()
+
+    with trace_operation("hayhooks.pipeline.run") as span:
+        span.set_content_tag("hayhooks.content.query", "visible-when-enabled")
+
+    traces = get_recent_traces(limit=10)
+    assert len(traces) == 1
+    trace_tags = {tag["key"]: tag["value"] for tag in traces[0]["tags"]}
+    assert trace_tags["hayhooks.content.query"] == "visible-when-enabled"

@@ -31,7 +31,11 @@ from haystack.tracing.tracer import NullTracer
 from hayhooks.durable._threading import is_async_callable
 from hayhooks.durable.context import _ExecutionSuspendedError
 from hayhooks.server.logger import log, normalize_trace_correlation_data
-from hayhooks.server.utils.live_trace_buffer import record_live_span_finish, record_live_span_start
+from hayhooks.server.utils.live_trace_buffer import (
+    record_live_span_finish,
+    record_live_span_start,
+    record_live_span_tags,
+)
 from hayhooks.settings import settings
 
 _TRACING_EXTRA_INSTALL_CMD = 'pip install "hayhooks[tracing]"'
@@ -160,6 +164,35 @@ def _record_live_span_outcome(
     )
 
 
+class _LiveBufferSpanProxy(Span):
+    def __init__(self, delegate: Span, *, trace_id: str, span_id: str) -> None:
+        self._delegate = delegate
+        self._trace_id = trace_id
+        self._span_id = span_id
+
+    def set_tag(self, key: str, value: Any) -> None:
+        self._delegate.set_tag(key, value)
+        record_live_span_tags(trace_id=self._trace_id, span_id=self._span_id, tags={key: value})
+
+    def set_tags(self, tags: dict[str, Any]) -> None:
+        self._delegate.set_tags(tags)
+        record_live_span_tags(trace_id=self._trace_id, span_id=self._span_id, tags=tags)
+
+    def set_content_tag(self, key: str, value: Any) -> None:
+        self._delegate.set_content_tag(key, value)
+        if tracer.is_content_tracing_enabled:
+            record_live_span_tags(trace_id=self._trace_id, span_id=self._span_id, tags={key: value})
+
+    def raw_span(self) -> Any:
+        return self._delegate.raw_span()
+
+    def get_correlation_data_for_logs(self) -> dict[str, Any]:
+        return self._delegate.get_correlation_data_for_logs()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+
 @contextmanager
 def _mirror_trace_context(
     *,
@@ -201,7 +234,7 @@ def _mirror_trace_context(
         )
 
         try:
-            yield span
+            yield _LiveBufferSpanProxy(span, trace_id=trace_id, span_id=span_id)
         except BaseException as exc:
             _record_live_span_outcome(
                 trace_id=trace_id,
