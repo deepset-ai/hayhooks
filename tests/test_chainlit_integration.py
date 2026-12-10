@@ -40,18 +40,10 @@ class TestIsChainlitAvailable:
         assert is_chainlit_available() is True
 
     def test_returns_false_when_not_installed(self, monkeypatch):
-        import builtins
-
-        original_import = builtins.__import__
-
-        def _import_mock(name, *args, **kwargs):
-            if name == "chainlit":
-                msg = "No module named 'chainlit'"
-                raise ImportError(msg)
-            return original_import(name, *args, **kwargs)
+        import importlib.util
 
         monkeypatch.delitem(sys.modules, "chainlit", raising=False)
-        monkeypatch.setattr(builtins, "__import__", _import_mock)
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "chainlit" else MagicMock())
         assert is_chainlit_available() is False
 
 
@@ -111,6 +103,112 @@ class TestMountChainlitApp:
         # Verify that public directory was mounted
         mounted_paths = {route.path for route in app.routes if hasattr(route, "path")}
         assert "/public" in mounted_paths, "Public directory should be mounted at /public"
+
+    def test_default_app_stages_root_before_importing_chainlit(
+        self, tmp_path, monkeypatch
+    ):
+        import builtins
+        import importlib.util
+        import os
+        import shutil
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        readonly_pkg_dir = tmp_path / "readonly_chainlit_app"
+        shutil.copytree(DEFAULT_CHAINLIT_APP_DIR, readonly_pkg_dir, ignore=shutil.ignore_patterns("__pycache__", ".files"))
+        custom_dir = tmp_path / "custom_elements"
+        custom_dir.mkdir()
+        (custom_dir / "CustomCard.jsx").write_text("export default function CustomCard() {}")
+
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP_DIR", readonly_pkg_dir)
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP", readonly_pkg_dir / "app.py")
+        monkeypatch.setattr(chainlit_utils_mod.settings, "chainlit_custom_elements_dir", str(custom_dir))
+        monkeypatch.delenv("CHAINLIT_APP_ROOT", raising=False)
+        monkeypatch.delitem(sys.modules, "chainlit", raising=False)
+        monkeypatch.delitem(sys.modules, "chainlit.utils", raising=False)
+
+        real_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *args, **kwargs: MagicMock() if name == "chainlit" else real_find_spec(name, *args, **kwargs),
+        )
+
+        observed_root_at_import: list[str | None] = []
+        mock_mount = MagicMock()
+        real_import = builtins.__import__
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+            if name in {"chainlit", "chainlit.utils"}:
+                observed_root_at_import.append(os.environ.get("CHAINLIT_APP_ROOT"))
+                fake_mod = MagicMock()
+                fake_mod.mount_chainlit = mock_mount
+                monkeypatch.setitem(sys.modules, name, fake_mod)
+                return fake_mod
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        public_dir = readonly_pkg_dir / "public"
+        elements_dir = public_dir / "elements"
+        for d in (elements_dir, public_dir, readonly_pkg_dir):
+            if d.exists():
+                d.chmod(0o555)
+
+        try:
+            assert is_chainlit_available() is True
+            assert observed_root_at_import == []
+
+            app = FastAPI()
+            mount_chainlit_app(app, path="/chat")
+
+            staged_root = Path(os.environ["CHAINLIT_APP_ROOT"])
+            assert observed_root_at_import == [str(staged_root)]
+            assert staged_root != readonly_pkg_dir
+            assert (staged_root / "public" / "elements" / "CustomCard.jsx").exists()
+            assert (staged_root / "public" / "theme.json").exists()
+            assert not (readonly_pkg_dir / "public" / "elements" / "CustomCard.jsx").exists()
+            mock_mount.assert_called_once_with(
+                app=app,
+                target=str(readonly_pkg_dir / "app.py"),
+                path="/chat",
+            )
+        finally:
+            for d in (readonly_pkg_dir, public_dir, elements_dir):
+                if d.exists():
+                    d.chmod(0o755)
+
+    def test_failed_mount_cleans_staged_dir_and_restores_env(self, tmp_path, monkeypatch):
+        import os
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        monkeypatch.setenv("CHAINLIT_APP_ROOT", "/original/root")
+        created_dirs: list[Path] = []
+        real_stage = chainlit_utils_mod._stage_default_chainlit_root
+
+        def tracking_stage() -> str:
+            staged = real_stage()
+            created_dirs.append(Path(staged))
+            return staged
+
+        monkeypatch.setattr(chainlit_utils_mod, "_stage_default_chainlit_root", tracking_stage)
+
+        failing_mount = MagicMock(side_effect=RuntimeError("mount exploded"))
+        fake_chainlit = MagicMock()
+        fake_chainlit_utils = MagicMock(mount_chainlit=failing_mount)
+        monkeypatch.setitem(sys.modules, "chainlit", fake_chainlit)
+        monkeypatch.setitem(sys.modules, "chainlit.utils", fake_chainlit_utils)
+        monkeypatch.delitem(sys.modules, "chainlit.config", raising=False)
+
+        with pytest.raises(RuntimeError, match="mount exploded"):
+            mount_chainlit_app(FastAPI(), path="/chat")
+
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+        assert os.environ["CHAINLIT_APP_ROOT"] == "/original/root"
 
 
 class TestCreateAppWithUI:
