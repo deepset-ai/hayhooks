@@ -132,6 +132,16 @@ async def test_skip_pipeline_from_mcp_listing(deploy_chat_with_website_mcp_skip)
 
 
 @pytest.mark.asyncio
+async def test_run_pipeline_as_tool_rejects_skip_mcp(deploy_chat_with_website_mcp_skip):
+    with pytest.raises(ValueError, match="not exposed via MCP"):
+        await run_pipeline_as_tool(
+            registry,
+            "chat_with_website_mcp_skip",
+            {"urls": ["https://www.google.com"], "question": "Should fail"},
+        )
+
+
+@pytest.mark.asyncio
 async def test_list_core_tools():
     tools = await list_core_tools()
     assert len(tools) == len(CoreTools)

@@ -155,6 +155,11 @@ async def run_pipeline_as_tool(
             msg = f"Pipeline '{name}' not found"
             raise ValueError(msg)
 
+        metadata = pipeline_registry.get_metadata(name) or {}
+        if metadata.get("skip_mcp"):
+            msg = f"Pipeline '{name}' is not exposed via MCP"
+            raise ValueError(msg)
+
         result = await _execute_pipeline_run(pipeline_wrapper, arguments)
 
         log.trace("Pipeline '{}' returned result: {}", name, result)
@@ -177,8 +182,8 @@ async def _handle_deploy_pipeline(
         pipeline_name=arguments["name"],
         files=arguments["files"],
         app=fastapi_app,
-        save_files=arguments["save_files"],
-        overwrite=arguments["overwrite"],
+        save_files=arguments.get("save_files", True),
+        overwrite=arguments.get("overwrite", False),
     )
     return [TextContent(type="text", text=f"Pipeline '{result['name']}' deployed successfully")]
 
