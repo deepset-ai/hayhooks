@@ -17,10 +17,8 @@ _HAYSTACK_ERROR = "Durable execution requires Haystack 3.1+. Install `hayhooks[d
 _MIN_HAYSTACK_VERSION = (3, 1)
 _MAX_HAYSTACK_VERSION = (4, 0)
 _AGENT_FINAL = "final"
-# Mirrors Haystack's _INTERNAL_STATE_KEYS: the Agent strips these from its result, so a replay must too.
-_AGENT_PRIVATE_STATE = frozenset(
-    ("continue_run", "stop_run", "tools", "hook_context", "context_tokens", "max_agent_steps", "hook_point")
-)
+# The Agent sets these from the live run, so a checkpoint neither stores nor overrides them.
+_AGENT_LIVE_STATE = ["tools", "hook_context", "max_agent_steps", "hook_point"]
 _active_agent_exit_conditions: ContextVar[tuple[str, ...] | None] = ContextVar(
     "hayhooks_durable_agent_exit_conditions", default=None
 )
@@ -40,7 +38,7 @@ with LazyImport(_HAYSTACK_ERROR) as _haystack_import:
 
 def _agent_checkpoint(state: State, *, final: bool = False) -> dict[str, JsonValue]:
     return {
-        "state": cast(Any, state).to_dict(skip_keys=["tools", "hook_context"]),
+        "state": cast(Any, state).to_dict(skip_keys=_AGENT_LIVE_STATE),
         "phase": _AGENT_FINAL if final else None,
     }
 
@@ -50,7 +48,7 @@ def _restore_agent_state(context: DurableContext, state: State) -> None:
     state_payload = checkpoint.get("state") if isinstance(checkpoint, dict) else None
     if isinstance(state_payload, dict):
         restored = State.from_dict(state_payload)
-        live = {key: state.data.get(key) for key in ("tools", "hook_context")}
+        live = {key: state.data.get(key) for key in _AGENT_LIVE_STATE}
         state.data.clear()
         state.data.update(restored.data)
         state.data.update({key: value for key, value in live.items() if value is not None})
@@ -299,9 +297,8 @@ class HaystackDurableAdapter:
         ):
             return None
         state_payload = cast(dict[str, Any], checkpoint["state"])
-        result = {
-            key: value for key, value in State.from_dict(state_payload).data.items() if key not in _AGENT_PRIVATE_STATE
-        }
+        outputs = self.target.__haystack_output__
+        result = {key: value for key, value in State.from_dict(state_payload).data.items() if key in outputs}
         if messages := result.get("messages"):
             result["last_message"] = messages[-1]
         return result
