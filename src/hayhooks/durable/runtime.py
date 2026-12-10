@@ -307,7 +307,10 @@ class DurableDeployment:
             if stopping:
                 grace = self.config.shutdown_grace_seconds
                 await asyncio.wait(stopping, timeout=max(0.0, self._shutdown_deadline + grace - loop.time()))
-        await self._drain_store()
+        # A drain past the deadline is left to wait_drained(); cancelling it leaves the store's own tasks running.
+        with suppress(asyncio.TimeoutError):
+            remaining = self._shutdown_deadline + self.config.shutdown_grace_seconds - loop.time()
+            await asyncio.wait_for(self._drain_store(), timeout=max(0.0, remaining))
 
     async def _drain_store(self) -> None:
         drain = getattr(self.store, "drain", None)

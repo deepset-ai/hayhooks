@@ -1607,8 +1607,117 @@ async def test_shared_reader_disables_on_client_id_noperm_and_survives_transient
         await viewing2.drain()
         assert unblock_calls >= 1
         from hayhooks.durable.redis import _ChunkReader
-        reader = _ChunkReader.shared(viewer2, redis, viewing2.keys.base, 64)
+        from hayhooks.durable.store import chunk_read_count
+
+        reader = _ChunkReader.shared(viewer2, redis, viewing2.keys.base, chunk_read_count(viewing2.config))
         assert reader._disabled is False
+
+
+async def test_a_wait_joining_a_failed_shared_read_falls_back_to_its_own_read(redis_store, monkeypatch) -> None:
+    import hayhooks.durable.redis as durable_redis
+    from redis.exceptions import ResponseError
+
+    redis, store = redis_store
+    first = await claim_one(store, lease_ms=10_000)
+    second = await _claim_second_run(store)
+    joined_read = asyncio.Event()
+    real_read_once = durable_redis._ChunkReader._read_once
+    failed = False
+
+    async def fail_once_after_join(reader, connection, waits):
+        nonlocal failed
+        if failed:
+            return await real_read_once(reader, connection, waits)
+        failed = True
+        await joined_read.wait()
+        msg = "WRONGTYPE Operation against a key holding the wrong kind of value"
+        raise ResponseError(msg)
+
+    monkeypatch.setattr(durable_redis._ChunkReader, "_read_once", fail_once_after_join)
+    async with Redis.from_url(os.environ["HAYHOOKS_TEST_REDIS_URL"]) as viewer:
+        viewing = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer, config=store.config, key_prefix=store_prefix(store)
+        )
+        waiting = asyncio.create_task(viewing.wait_chunks(first.run_id, CHUNK_CURSOR_START, 5))
+        await asyncio.sleep(0.05)
+        joined = asyncio.create_task(viewing.wait_chunks(second.run_id, CHUNK_CURSOR_START, 5))
+        await asyncio.sleep(0.05)
+        joined_read.set()
+        await asyncio.sleep(0.05)
+        await store.append_chunks(second.run_id, 1, second.fence, "worker", [b"after-failure"])
+        try:
+            assert [chunk.data for chunk in await asyncio.wait_for(joined, 1)] == [b"after-failure"]
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await viewing.drain()
+
+
+async def test_a_denied_client_unblock_falls_back_to_per_viewer_reads(redis_store, monkeypatch) -> None:
+    from redis.exceptions import NoPermissionError
+
+    redis, store = redis_store
+    first = await claim_one(store, lease_ms=10_000)
+    second = await _claim_second_run(store)
+    denied = 0
+
+    async def deny_unblock(*_args, **_kwargs):
+        nonlocal denied
+        denied += 1
+        msg = "NOPERM this user has no permissions to run the 'client|unblock' command"
+        raise NoPermissionError(msg)
+
+    monkeypatch.setattr(redis, "client_unblock", deny_unblock)
+    async with Redis.from_url(os.environ["HAYHOOKS_TEST_REDIS_URL"]) as viewer:
+        viewing = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer, config=store.config, key_prefix=store_prefix(store)
+        )
+        waiting = asyncio.create_task(viewing.wait_chunks(first.run_id, CHUNK_CURSOR_START, 5))
+        await asyncio.sleep(0.1)
+        joined = asyncio.create_task(viewing.wait_chunks(second.run_id, CHUNK_CURSOR_START, 5))
+        await asyncio.sleep(0.1)
+        await store.append_chunks(second.run_id, 1, second.fence, "worker", [b"joined"])
+        await store.append_chunks(first.run_id, 1, first.fence, "worker", [b"first"])
+        try:
+            assert [chunk.data for chunk in await asyncio.wait_for(joined, 1)] == [b"joined"]
+            assert [chunk.data for chunk in await asyncio.wait_for(waiting, 1)] == [b"first"]
+            assert denied == 1
+        finally:
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await viewing.drain()
+
+
+async def test_a_viewer_client_on_another_address_never_shares_reads(redis_store, monkeypatch) -> None:
+    from urllib.parse import urlsplit
+
+    redis, store = redis_store
+    control = await claim_one(store, lease_ms=10_000)
+    url = urlsplit(os.environ["HAYHOOKS_TEST_REDIS_URL"])
+    aliases = {"127.0.0.1": "localhost", "localhost": "127.0.0.1"}
+    if url.hostname not in aliases:
+        pytest.skip("needs a localhost Redis to reach one server under another address")
+    other = url._replace(netloc=url.netloc.replace(url.hostname, aliases[url.hostname], 1)).geturl()
+    send = AbstractConnection.send_packed_command
+    client_commands = []
+
+    async def record(connection, command, *args, **kwargs):
+        packed = command if isinstance(command, bytes) else b"".join(command)
+        if b"\r\nCLIENT\r\n" in packed and (b"\r\nID\r\n" in packed or b"\r\nUNBLOCK\r\n" in packed):
+            client_commands.append(packed)
+        await send(connection, command, *args, **kwargs)
+
+    async with Redis.from_url(other) as viewer:
+        viewing = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer, config=store.config, key_prefix=store_prefix(store)
+        )
+        monkeypatch.setattr(AbstractConnection, "send_packed_command", record)
+        waiting = asyncio.create_task(viewing.wait_chunks(control.run_id, CHUNK_CURSOR_START, 2))
+        await asyncio.sleep(0.05)
+        await store.append_chunks(control.run_id, 1, control.fence, "worker", [b"plain"])
+        assert [chunk.data for chunk in await asyncio.wait_for(waiting, 1)] == [b"plain"]
+        assert client_commands == []
+        await viewing.drain()
 
 
 async def test_append_batcher_splits_batches_beyond_call_limit(redis_store, round_trips, monkeypatch) -> None:

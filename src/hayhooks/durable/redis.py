@@ -800,7 +800,12 @@ class RedisExecutionStore:
         count = chunk_read_count(self.config)
         with _redis_errors():
             pool = getattr(self.redis, "connection_pool", None)
-            if isinstance(self.viewer, Redis) and pool is not None and self.viewer.connection_pool is not pool:
+            if (
+                isinstance(self.viewer, Redis)
+                and pool is not None
+                and self.viewer.connection_pool is not pool
+                and _same_server(self.viewer.connection_pool, pool)
+            ):
                 loop = asyncio.get_running_loop()
                 reader = self._chunk_readers.get(loop)
                 if reader is None:
@@ -1369,7 +1374,6 @@ class _ChunkReader:
     async def _unblock(self, generation: int) -> None:
         while self._reading and self._generation == generation:
             try:
-                # shortcut: CLIENT UNBLOCK uses control client, upgrade if viewer_client targets a read replica.
                 if self._client_id is not None and await self._control.client_unblock(self._client_id):
                     return
             except ResponseError:
@@ -1420,7 +1424,8 @@ class _ChunkReader:
                         self._client_id = None
                         self._conn_writer_id = None
         except ResponseError:
-            pass
+            # Waits that joined during the failed read fall back to their own read.
+            self._finish_waits(self._waits.copy())
         except asyncio.CancelledError:
             self._finish_waits(self._waits.copy())
             raise
@@ -1497,6 +1502,17 @@ class _ChunkReader:
                     reply.set_exception(ChunkCursorExpiredError(wait.cursor))
                 else:
                     reply.set_result(entries)
+
+
+def _same_server(first: Any, second: Any) -> bool:
+    """Whether two pools reach one server: client ids, and so CLIENT UNBLOCK, are per server."""
+
+    def address(pool: Any) -> tuple[Any, ...]:
+        kwargs = getattr(pool, "connection_kwargs", None) or {}
+        names = (kwargs.get("host"), kwargs.get("port"), kwargs.get("path"))
+        return (*names, getattr(pool, "service_name", None), getattr(pool, "is_master", None))
+
+    return address(first) == address(second)
 
 
 def _validate_client(client: Any) -> None:
