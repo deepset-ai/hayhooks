@@ -17,7 +17,10 @@ _HAYSTACK_ERROR = "Durable execution requires Haystack 3.1+. Install `hayhooks[d
 _MIN_HAYSTACK_VERSION = (3, 1)
 _MAX_HAYSTACK_VERSION = (4, 0)
 _AGENT_FINAL = "final"
-_AGENT_PRIVATE_STATE = frozenset(("continue_run", "tools", "hook_context", "context_tokens"))
+# Mirrors Haystack's _INTERNAL_STATE_KEYS: the Agent strips these from its result, so a replay must too.
+_AGENT_PRIVATE_STATE = frozenset(
+    ("continue_run", "stop_run", "tools", "hook_context", "context_tokens", "max_agent_steps", "hook_point")
+)
 _active_agent_exit_conditions: ContextVar[tuple[str, ...] | None] = ContextVar(
     "hayhooks_durable_agent_exit_conditions", default=None
 )
