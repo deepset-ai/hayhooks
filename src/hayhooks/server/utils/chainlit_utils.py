@@ -6,8 +6,10 @@ for Hayhooks, allowing users to interact with deployed pipelines through
 a chat interface.
 """
 
+import atexit
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from fastapi.staticfiles import StaticFiles
@@ -45,6 +47,9 @@ def _seed_public_assets(app_root: str) -> None:
     """
     builtin_public = DEFAULT_CHAINLIT_APP_DIR / "public"
     if not builtin_public.is_dir():
+        return
+
+    if Path(app_root).resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve():
         return
 
     target_public = Path(app_root) / "public"
@@ -94,6 +99,36 @@ def _merge_custom_elements(app_root: str) -> None:
         log.info("Loaded custom Chainlit element: {}", jsx_file.stem)
 
 
+def _custom_element_files() -> list[Path]:
+    custom_dir_str = settings.chainlit_custom_elements_dir
+    if not custom_dir_str:
+        return []
+    custom_dir = Path(custom_dir_str).resolve()
+    if not custom_dir.is_dir():
+        return []
+    return list(custom_dir.glob("*.jsx"))
+
+
+def _copy_tree_writable(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_dir():
+            _copy_tree_writable(item, target)
+        elif item.is_file():
+            shutil.copyfile(item, target)
+
+
+def _stage_default_chainlit_root() -> str:
+    staged_root = Path(tempfile.mkdtemp(prefix="hayhooks-chainlit-"))
+    atexit.register(shutil.rmtree, staged_root, ignore_errors=True)
+    for subdir in (".chainlit", "public"):
+        source = DEFAULT_CHAINLIT_APP_DIR / subdir
+        if source.is_dir():
+            _copy_tree_writable(source, staged_root / subdir)
+    return str(staged_root)
+
+
 def mount_chainlit_app(
     app,
     target: str | Path | None = None,
@@ -125,30 +160,27 @@ def mount_chainlit_app(
         msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
         raise ImportError(msg) from e
 
-    if target is None:
+    using_default_app = target is None
+    if using_default_app:
         target = str(DEFAULT_CHAINLIT_APP)
-        app_root = str(DEFAULT_CHAINLIT_APP_DIR)
+        app_root = _stage_default_chainlit_root() if _custom_element_files() else str(DEFAULT_CHAINLIT_APP_DIR)
     else:
         target = str(target)
         app_root = str(Path(target).parent)
 
-    # Verify the target file exists
     target_path = Path(target)
     if not target_path.exists():
         msg = f"Chainlit app file not found: {target}"
         raise FileNotFoundError(msg)
 
-    # Ensure CHAINLIT_APP_ROOT points to the correct directory for theme/config
     current_root = os.environ.get("CHAINLIT_APP_ROOT", "")
     if current_root != app_root:
         os.environ["CHAINLIT_APP_ROOT"] = app_root
         log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
 
-    # Seed the public directory with built-in assets (logos, favicons, theme)
-    # so that custom apps inherit them without having to copy everything manually.
-    _seed_public_assets(app_root)
+    if not using_default_app:
+        _seed_public_assets(app_root)
 
-    # Merge user-provided custom elements into public/elements/
     _merge_custom_elements(app_root)
 
     log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target)

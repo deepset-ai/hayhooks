@@ -112,6 +112,51 @@ class TestMountChainlitApp:
         mounted_paths = {route.path for route in app.routes if hasattr(route, "path")}
         assert "/public" in mounted_paths, "Public directory should be mounted at /public"
 
+    def test_default_app_with_custom_elements_does_not_write_to_package_dir(
+        self, tmp_path, monkeypatch, mock_chainlit_modules
+    ):
+        import os
+        import shutil
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        readonly_pkg_dir = tmp_path / "readonly_chainlit_app"
+        shutil.copytree(DEFAULT_CHAINLIT_APP_DIR, readonly_pkg_dir, ignore=shutil.ignore_patterns("__pycache__", ".files"))
+        custom_dir = tmp_path / "custom_elements"
+        custom_dir.mkdir()
+        (custom_dir / "CustomCard.jsx").write_text("export default function CustomCard() {}")
+
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP_DIR", readonly_pkg_dir)
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP", readonly_pkg_dir / "app.py")
+        monkeypatch.setattr(chainlit_utils_mod.settings, "chainlit_custom_elements_dir", str(custom_dir))
+        monkeypatch.delenv("CHAINLIT_APP_ROOT", raising=False)
+
+        public_dir = readonly_pkg_dir / "public"
+        elements_dir = public_dir / "elements"
+        for d in (elements_dir, public_dir, readonly_pkg_dir):
+            if d.exists():
+                d.chmod(0o555)
+
+        try:
+            app = FastAPI()
+            mount_chainlit_app(app, path="/chat")
+
+            staged_root = Path(os.environ["CHAINLIT_APP_ROOT"])
+            assert staged_root != readonly_pkg_dir
+            assert (staged_root / "public" / "elements" / "CustomCard.jsx").exists()
+            assert (staged_root / "public" / "theme.json").exists()
+            assert not (readonly_pkg_dir / "public" / "elements" / "CustomCard.jsx").exists()
+            mock_chainlit_modules.assert_called_once_with(
+                app=app,
+                target=str(readonly_pkg_dir / "app.py"),
+                path="/chat",
+            )
+        finally:
+            for d in (readonly_pkg_dir, public_dir, elements_dir):
+                if d.exists():
+                    d.chmod(0o755)
+
 
 class TestCreateAppWithUI:
     def test_ui_not_mounted_by_default(self, monkeypatch):
