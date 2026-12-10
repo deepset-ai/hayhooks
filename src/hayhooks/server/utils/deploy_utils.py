@@ -385,6 +385,19 @@ def _payload_key_is_sensitive(key: str) -> bool:
     return any(pattern in lower for pattern in _SENSITIVE_KEY_PATTERNS)
 
 
+def _redact_payload_for_logging(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: "[redacted]" if _payload_key_is_sensitive(str(key)) else _redact_payload_for_logging(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_payload_for_logging(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_payload_for_logging(item) for item in value)
+    return value
+
+
 def _payload_value_to_safe_text(value: Any) -> str:  # noqa: PLR0911
     if value is None:
         return "null"
@@ -533,7 +546,9 @@ def create_run_endpoint_handler(
         payload = run_req.model_dump()
         trace_tags = _build_run_trace_tags(pipeline_name, payload)
 
-        log.bind(params=payload).opt(colors=True).info("Running pipeline '<bold>{}</bold>'", pipeline_name)
+        log.bind(params=_redact_payload_for_logging(payload)).opt(colors=True).info(
+            "Running pipeline '<bold>{}</bold>'", pipeline_name
+        )
         t0 = time.monotonic()
         result = await _execute_pipeline_run_with_tracing(
             pipeline_wrapper,
