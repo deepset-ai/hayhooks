@@ -338,12 +338,20 @@ class _ClaimedExecution:
             if self._compact is not None:
                 try:
                     compacted = tuple(self._compact(chunks))
-                    if all(len(chunk) <= self.store.config.max_stream_chunk_bytes for chunk in compacted):
-                        chunks = compacted
                 except Exception as error:
                     log.bind(run_id=self.control.run_id, exception_type=type(error).__name__).debug(
                         "Durable chunk compaction failed; writing the chunks as buffered"
                     )
+                else:
+                    max_bytes = self.store.config.max_stream_chunk_bytes
+                    if all(isinstance(chunk, bytes) and len(chunk) <= max_bytes for chunk in compacted):
+                        chunks = compacted
+                    else:
+                        log.bind(run_id=self.control.run_id).debug(
+                            "Durable chunk compaction returned invalid chunks; writing the chunks as buffered"
+                        )
+            if not chunks:
+                return
             try:
                 await self.store.append_chunks(
                     self.control.run_id,

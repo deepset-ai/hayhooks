@@ -1402,13 +1402,6 @@ async def test_concurrent_reads_share_the_viewer_connection(redis_store) -> None
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         await deployment.close()
-        for _ in range(100):
-            try:
-                await viewer.ping()
-            except RedisConnectionError:
-                await asyncio.sleep(0.01)
-                continue
-            break
         assert await viewer.ping()
         assert await viewing.wait_chunks("run_1", CHUNK_CURSOR_START, 0.05) == await blocked
     finally:
@@ -1525,6 +1518,123 @@ async def test_a_wait_on_another_run_joins_the_shared_blocking_read(redis_store,
         finally:
             waiting.cancel()
             await asyncio.gather(waiting, return_exceptions=True)
+            await views[0].drain()
+
+
+async def test_shared_reader_respects_viewer_socket_timeout(redis_store) -> None:
+    redis, store = redis_store
+    control = await claim_one(store, lease_ms=10_000)
+    async with Redis.from_url(
+        os.environ["HAYHOOKS_TEST_REDIS_URL"], max_connections=1, socket_timeout=0.35
+    ) as viewer:
+        viewing = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer, config=store.config, key_prefix=store_prefix(store)
+        )
+        first_wait = asyncio.create_task(viewing.wait_chunks("run_1", CHUNK_CURSOR_START, 0.25))
+        await asyncio.sleep(0.15)
+        second_wait = asyncio.create_task(viewing.wait_chunks("run_1", CHUNK_CURSOR_START, 0.6))
+        assert await first_wait == ()
+        await asyncio.sleep(0.3)
+        await store.append_chunks("run_1", 1, control.fence, "worker", [b"after-socket-window"])
+        chunks = await second_wait
+        assert [chunk.data for chunk in chunks] == [b"after-socket-window"]
+        await viewing.drain()
+
+
+async def test_shared_reader_disables_on_client_id_noperm_and_survives_transient_unblock(
+    redis_store, monkeypatch
+) -> None:
+    from redis.exceptions import NoPermissionError
+
+    redis, store = redis_store
+    control = await claim_one(store, lease_ms=10_000)
+
+    async with Redis.from_url(os.environ["HAYHOOKS_TEST_REDIS_URL"]) as viewer:
+        viewing = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer, config=store.config, key_prefix=store_prefix(store)
+        )
+        await store.append_chunks("run_1", 1, control.fence, "worker", [b"ok"])
+        real_send = AbstractConnection.send_packed_command
+        real_read = AbstractConnection.read_response
+        client_id_connections: set[int] = set()
+        client_id_errors = 0
+
+        async def track_client_id(connection, command, *args, **kwargs):
+            packed = command if isinstance(command, bytes) else b"".join(command)
+            if b"\r\nCLIENT\r\n$2\r\nID\r\n" in packed:
+                client_id_connections.add(id(connection))
+            return await real_send(connection, command, *args, **kwargs)
+
+        async def deny_client_id(connection, *args, **kwargs):
+            nonlocal client_id_errors
+            if id(connection) in client_id_connections:
+                client_id_connections.discard(id(connection))
+                client_id_errors += 1
+                msg = "NOPERM this user has no permissions to run the 'client|id' command"
+                raise NoPermissionError(msg)
+            return await real_read(connection, *args, **kwargs)
+
+        monkeypatch.setattr(AbstractConnection, "send_packed_command", track_client_id)
+        monkeypatch.setattr(AbstractConnection, "read_response", deny_client_id)
+        chunks = await viewing.wait_chunks("run_1", CHUNK_CURSOR_START, 0.2)
+        assert [chunk.data for chunk in chunks] == [b"ok"]
+        assert client_id_errors == 1
+        chunks_again = await viewing.wait_chunks("run_1", CHUNK_CURSOR_START, 0.2)
+        assert [chunk.data for chunk in chunks_again] == [b"ok"]
+        assert client_id_errors == 1
+        monkeypatch.setattr(AbstractConnection, "send_packed_command", real_send)
+        monkeypatch.setattr(AbstractConnection, "read_response", real_read)
+        await viewing.drain()
+
+    async with Redis.from_url(os.environ["HAYHOOKS_TEST_REDIS_URL"]) as viewer2:
+        viewing2 = RedisExecutionStore(
+            redis, "jobs", viewer_client=viewer2, config=store.config, key_prefix=store_prefix(store)
+        )
+        unblock_calls = 0
+
+        async def flaky_unblock(*_args, **_kwargs):
+            nonlocal unblock_calls
+            unblock_calls += 1
+            msg = "transient disconnect"
+            raise RedisConnectionError(msg)
+
+        monkeypatch.setattr(redis, "client_unblock", flaky_unblock)
+        wait_task = asyncio.create_task(viewing2.wait_chunks("run_1", (await store.read_chunks("run_1", CHUNK_CURSOR_START))[-1].cursor, 0.3))
+        await asyncio.sleep(0.05)
+        wait_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_task
+        await viewing2.drain()
+        assert unblock_calls >= 1
+        from hayhooks.durable.redis import _ChunkReader
+        reader = _ChunkReader.shared(viewer2, redis, viewing2.keys.base, 64)
+        assert reader._disabled is False
+
+
+async def test_append_batcher_splits_batches_beyond_call_limit(redis_store, round_trips, monkeypatch) -> None:
+    import hayhooks.durable.redis as durable_redis
+
+    _redis, store = redis_store
+    first = await claim_one(store, lease_ms=10_000)
+    second = await _claim_second_run(store)
+    await store.submit(contract_control("jobs", "run_3", idempotency="third", binding="third"), b"input")
+    third_claim = await store.claim(Claim("worker", 0, 10_000, 3, "v1", ATTEMPTS_ERROR))
+    assert third_claim is not None
+    third = third_claim.next_control
+    await store.append_chunks(first.run_id, 1, first.fence, "worker", [b"warm"])
+
+    monkeypatch.setattr(durable_redis, "_MAX_APPEND_BATCH_CALLS", 2)
+    round_trips.clear()
+    await asyncio.gather(
+        store.append_chunks(first.run_id, 1, first.fence, "worker", [b"one"]),
+        store.append_chunks(second.run_id, 1, second.fence, "worker", [b"two"]),
+        store.append_chunks(third.run_id, 1, third.fence, "worker", [b"three"]),
+    )
+
+    assert len(round_trips) == 2
+    assert [chunk.data for chunk in await store.read_chunks(first.run_id, CHUNK_CURSOR_START)] == [b"warm", b"one"]
+    assert [chunk.data for chunk in await store.read_chunks(second.run_id, CHUNK_CURSOR_START)] == [b"two"]
+    assert [chunk.data for chunk in await store.read_chunks(third.run_id, CHUNK_CURSOR_START)] == [b"three"]
 
 
 async def test_commits_beyond_the_lua_argument_limit(redis_store) -> None:
