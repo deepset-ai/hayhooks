@@ -1393,8 +1393,8 @@ class _ChunkReader:
         remaining = min(_MAX_SHARED_BLOCK_SECONDS, max(0.001, min(deadlines) - now)) if deadlines else 0.05
         socket_timeout = getattr(connection, "socket_timeout", None)
         if isinstance(socket_timeout, int | float) and socket_timeout > 0:
-            cap = max(0.05, socket_timeout - min(1.0, socket_timeout * 0.25))
-            remaining = min(remaining, cap)
+            # Redis expires a block on its next tick, up to 1/hz late (100ms by default), so leave half for that.
+            remaining = min(remaining, socket_timeout / 2)
         return max(1, math.ceil(remaining * 1_000))
 
     async def _read(self) -> None:
