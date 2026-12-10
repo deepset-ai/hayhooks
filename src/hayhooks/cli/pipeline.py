@@ -96,10 +96,10 @@ def deploy_yaml(  # noqa: PLR0913
 @pipeline.command()
 def deploy_files(
     ctx: typer.Context,
-    name: Annotated[str | None, typer.Option("--name", "-n", help="The name of the pipeline to deploy.")],
-    pipeline_dir: Path = typer.Argument(  # noqa: B008
-        help="The path to the directory containing the pipeline files to deploy."
-    ),
+    pipeline_dir: Annotated[
+        Path, typer.Argument(help="The path to the directory containing the pipeline files to deploy.")
+    ],
+    name: Annotated[str | None, typer.Option("--name", "-n", help="The name of the pipeline to deploy.")] = None,
     overwrite: Annotated[
         bool, typer.Option("--overwrite", "-o", help="Whether to overwrite the pipeline if it already exists.")
     ] = False,

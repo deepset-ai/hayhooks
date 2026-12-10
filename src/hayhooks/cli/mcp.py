@@ -24,9 +24,7 @@ def run(  # noqa: PLR0913
     json_response: Annotated[
         bool, typer.Option("--json-response", "-j", help="Enable JSON responses instead of SSE streams")
     ] = False,
-    debug: Annotated[
-        bool, typer.Option("--debug", "-d", help="If true, tracebacks should be returned on errors")
-    ] = False,
+    debug: Annotated[bool, typer.Option("--debug", help="If true, tracebacks should be returned on errors")] = False,
 ) -> None:
     """
     Run the standalone MCP server (deprecated: use 'hayhooks run --with-mcp').
@@ -54,6 +52,7 @@ def run(  # noqa: PLR0913
     settings.mcp_host = host
     settings.mcp_port = port
     settings.pipelines_dir = pipelines_dir
+    settings.show_tracebacks = debug
 
     if additional_python_path:
         settings.additional_python_path = additional_python_path
