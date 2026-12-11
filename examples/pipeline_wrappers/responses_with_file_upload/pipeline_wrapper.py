@@ -26,7 +26,7 @@ from hayhooks import BasePipelineWrapper, async_streaming_generator, chat_messag
 
 _file_store: dict[str, dict] = {}
 
-AGENT_MODEL = "gpt-4.1-mini"
+AGENT_MODEL = "gpt-6-luna"
 
 
 def read_file(path: str) -> str:
@@ -96,7 +96,7 @@ async def _strip_tool_calls(gen: AsyncGenerator) -> AsyncGenerator:
 class PipelineWrapper(BasePipelineWrapper):
     def setup(self) -> None:
         self.agent = Agent(
-            chat_generator=OpenAIChatGenerator(model=AGENT_MODEL),
+            chat_generator=OpenAIChatGenerator(model=AGENT_MODEL, generation_kwargs={"reasoning_effort": "none"}),
             system_prompt=SYSTEM_PROMPT,
             tools=[read_file_tool, read_uploaded_file_tool],
         )

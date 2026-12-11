@@ -53,7 +53,7 @@ class PipelineWrapper(BasePipelineWrapper):
     }
 
     def setup(self) -> None:
-        model = os.getenv("EXAMPLE_AGENT_MODEL", "gpt-4o-mini")
+        model = os.getenv("EXAMPLE_AGENT_MODEL", "gpt-6-luna")
         self.pipeline = Agent(
             chat_generator=OpenAIResponsesChatGenerator(model=model),
             tools=[lookup_order, search_policy],
