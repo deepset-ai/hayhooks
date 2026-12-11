@@ -1695,7 +1695,7 @@ async def test_cancelled_async_work_keeps_ownership_until_it_exits(deployment_fa
         return Result(value=request.value)
 
     deployment = await deployment_factory(
-        runner, config=RuntimeConfig(poll_interval_seconds=0.005, lease_duration_ms=300, shutdown_grace_seconds=0)
+        runner, config=RuntimeConfig(poll_interval_seconds=0.005, lease_duration_ms=900, shutdown_grace_seconds=0)
     )
     run_id = (await deployment.submit({"value": 1})).control.run_id
     await asyncio.wait_for(started.wait(), timeout=1)
@@ -1704,7 +1704,7 @@ async def test_cancelled_async_work_keeps_ownership_until_it_exits(deployment_fa
         await asyncio.wait_for(deployment.close(), timeout=1)
         await asyncio.wait_for(cancelled.wait(), timeout=1)
         drain = asyncio.create_task(deployment.wait_drained())
-        await asyncio.sleep(0.4)  # Retained work must keep heartbeating beyond the initial lease.
+        await asyncio.sleep(1.4)  # Past the last pre-close heartbeat plus a full lease: renewals must keep the claim.
         await asyncio.wait_for(deployment.close(), timeout=1)
         assert not drain.done()
         assert (await deployment.get(run_id)).control.status is ExecutionStatus.RUNNING
