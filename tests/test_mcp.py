@@ -98,6 +98,22 @@ async def test_fail_to_run_pipeline_as_tool():
 
 
 @pytest.mark.asyncio
+async def test_run_pipeline_as_tool_redacts_sensitive_arguments_in_debug_logs():
+    from hayhooks.server.logger import log
+
+    messages: list[str] = []
+    sink_id = log.add(lambda message: messages.append(str(message)), level="DEBUG")
+    try:
+        with pytest.raises(ValueError):
+            await run_pipeline_as_tool(registry, "non_existent_pipeline", {"api_key": "sk-top-secret", "query": "hi"})
+    finally:
+        log.remove(sink_id)
+
+    assert any("'query': 'hi'" in message for message in messages)
+    assert not any("sk-top-secret" in message for message in messages)
+
+
+@pytest.mark.asyncio
 async def test_run_pipeline_as_tool_returns_text_content(deploy_chat_with_website_mcp):
     from mcp.types import TextContent
 
