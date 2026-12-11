@@ -130,13 +130,14 @@ def _probe_redis_class():
     from redis.asyncio import Redis
 
     class ProbeRedis(Redis):
-        """Records aclose() and rejects later commands, so a reconnecting client cannot hide an early close."""
+        """Observe pool shutdown and reject commands after a client closes."""
 
         closed = False
 
         async def aclose(self, *args, **kwargs) -> None:
             self.closed = True
-            _events.append("aclose")
+            if self.auto_close_connection_pool:
+                _events.append("aclose")
             await super().aclose(*args, **kwargs)
 
         async def execute_command(self, *args, **options):

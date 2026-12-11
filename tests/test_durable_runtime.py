@@ -1302,6 +1302,26 @@ async def test_runtime_close_closes_deployments_concurrently(deployment_factory,
     await asyncio.wait_for(runtime.wait_drained(), 1)
 
 
+async def test_close_keeps_its_deadline_when_the_store_drain_hangs(deployment_factory, monkeypatch) -> None:
+    store = MemoryExecutionStore("jobs", config=StoreConfig(lease_commit_safety_ms=10))
+    release = asyncio.Event()
+
+    async def hung_drain() -> None:
+        await release.wait()
+
+    monkeypatch.setattr(store, "drain", hung_drain, raising=False)
+    deployment = await deployment_factory(
+        store=store, config=RuntimeConfig(poll_interval_seconds=0.01, shutdown_grace_seconds=0.1)
+    )
+
+    await asyncio.wait_for(deployment.close(), timeout=1)
+    drained = asyncio.create_task(deployment.wait_drained())
+    await asyncio.sleep(0.05)
+    assert not drained.done()
+    release.set()
+    await asyncio.wait_for(drained, timeout=1)
+
+
 async def test_wait_drained_requires_closed_admission(deployment_factory) -> None:
     deployment = await deployment_factory()
 

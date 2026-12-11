@@ -232,8 +232,8 @@ def status(ctx: typer.Context) -> None:
             table.add_column("Name", style="pipeline.name")
             table.add_column("Status", style="pipeline.status")
 
-            for idx, pipeline in enumerate(pipes, 1):
-                table.add_row(str(idx), pipeline, "Active")
+            for idx, pipeline_name in enumerate(pipes, 1):
+                table.add_row(str(idx), pipeline_name, "Active")
 
             console.print(table)
         else:
