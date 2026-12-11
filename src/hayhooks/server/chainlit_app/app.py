@@ -1,7 +1,7 @@
 from typing import Any, TypedDict
 
 # Note: This file is executed only when chainlit is installed and running.
-import chainlit as cl  # ty: ignore[unresolved-import]
+import chainlit as cl  # ty: ignore[import-not-found]
 import httpx
 
 from hayhooks.server.chainlit_app import utils
@@ -12,6 +12,7 @@ class StreamState(TypedDict):
     """State maintained during streaming response."""
 
     current_step: cl.Step | None
+    tool_steps: dict[str, cl.Step]
 
 
 # Configuration
@@ -144,6 +145,22 @@ async def handle_tool_result_event(data: dict[str, Any], state: StreamState) -> 
         await close_current_step(state)
 
 
+async def handle_agent_tool_call_event(data: dict[str, Any], state: StreamState) -> None:
+    """Open a step for a hayhooks.tool_call event, as emitted by stream_agent_chat."""
+    step = cl.Step(name=data.get("name", "tool"), type="tool")
+    await step.__aenter__()
+    step.input = data.get("arguments", "")
+    state["tool_steps"][data.get("call_id", "")] = step
+
+
+async def handle_agent_tool_result_event(data: dict[str, Any], state: StreamState) -> None:
+    """Close the step opened for the matching hayhooks.tool_call."""
+    if step := state["tool_steps"].pop(data.get("call_id", ""), None):
+        step.output = data.get("result", "")
+        step.is_error = bool(data.get("error"))
+        await step.__aexit__(None, None, None)
+
+
 async def handle_notification_event(data: dict[str, Any]) -> None:
     """Handle notification event (user notifications)."""
     notification_type = data.get("type", "info")
@@ -182,6 +199,7 @@ async def handle_open_webui_event(event: dict[str, Any], state: StreamState) -> 
     - tool_result: Tool call results (shown in code block)
     - notification: Toast notifications
     - custom_element: Rich UI widgets rendered via JSX CustomElements
+    - hayhooks.tool_call / hayhooks.tool_result: Agent tool steps from stream_agent_chat
     """
     event_type = event.get("type", "")
     data = event.get("data", {})
@@ -191,6 +209,8 @@ async def handle_open_webui_event(event: dict[str, Any], state: StreamState) -> 
         utils.EVENT_TOOL_RESULT: lambda: handle_tool_result_event(data, state),
         utils.EVENT_NOTIFICATION: lambda: handle_notification_event(data),
         utils.EVENT_CUSTOM_ELEMENT: lambda: handle_custom_element_event(data),
+        "hayhooks.tool_call": lambda: handle_agent_tool_call_event(data, state),
+        "hayhooks.tool_result": lambda: handle_agent_tool_result_event(data, state),
     }
 
     handler = handlers.get(event_type)
@@ -253,7 +273,7 @@ async def stream_chat_completion(
         httpx.HTTPStatusError: If response status is not 200.
         httpx.TimeoutException: If request times out.
     """
-    stream_state: StreamState = {"current_step": None}
+    stream_state: StreamState = {"current_step": None, "tool_steps": {}}
     response_parts: list[str] = []
 
     async with (
@@ -267,14 +287,16 @@ async def stream_chat_completion(
     ):
         response.raise_for_status()
 
-        async for line in response.aiter_lines():
-            content = await process_stream_line(line, stream_state)
-            if content:
-                response_parts.append(content)
-                await response_msg.stream_token(content)
-
-        # Cleanup any open steps
-        await close_current_step(stream_state)
+        try:
+            async for line in response.aiter_lines():
+                content = await process_stream_line(line, stream_state)
+                if content:
+                    response_parts.append(content)
+                    await response_msg.stream_token(content)
+        finally:
+            await close_current_step(stream_state)
+            for step in stream_state["tool_steps"].values():
+                await step.__aexit__(None, None, None)
 
     return "".join(response_parts)
 

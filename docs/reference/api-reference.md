@@ -23,7 +23,9 @@ For general endpoint protection, use:
 
 ### Pipeline Management
 
-The deploy and undeploy endpoints exist only in the default, live-deployment mode. A server in
+The deploy and undeploy endpoints exist only in the default, live-deployment mode with
+`HAYHOOKS_RUNTIME_DEPLOY_ENABLED=true` (the default). Set it to `false` to disable runtime deployment
+while continuing to load pipelines at startup; these endpoints then return `404`. A server in
 [durable mode](../features/durable-execution.md#durable-mode) does not register them, so they return `404`.
 
 #### Deploy Pipeline (files)
@@ -261,7 +263,8 @@ See [Monitoring API](../features/durable-execution.md#monitoring-api) and
 ### Pipeline diagrams
 
 `GET /draw/{pipeline_name}` returns a PNG for a deployed Haystack target that
-supports `draw()`. A missing target returns `404`.
+supports `draw()`. A missing target returns `404`, and a target that cannot be
+drawn returns `501`.
 
 ### OpenAI Compatibility
 
@@ -328,9 +331,9 @@ streaming behavior, and file storage.
 
 Use the same endpoints with `"stream": true`. Hayhooks streams chunks in OpenAI-compatible format.
 
-### MCP Server
+### MCP & A2A Protocols
 
-> MCP runs in a separate Starlette app when invoked via `hayhooks mcp run`. Use the configured Streamable HTTP endpoint `/mcp` or SSE `/sse` depending on your client. See the MCP feature page for details.
+> Enable MCP at `/mcp` and A2A at `/a2a` on the main server with `hayhooks run --with-mcp --with-a2a` (the standalone `hayhooks mcp run` and `hayhooks a2a run` commands are deprecated). See the [MCP](../features/mcp-support.md) and [A2A](../features/a2a-support.md) feature pages for details.
 
 ### Interactive API Documentation
 

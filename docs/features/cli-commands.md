@@ -9,6 +9,7 @@ The Hayhooks CLI allows you to:
 - Start and manage the Hayhooks server
 - Deploy and undeploy pipelines
 - Run pipelines with custom inputs
+- Chat with deployed Agents and inspect their tool calls
 - Monitor server status and health
 - Manage MCP server operations
 
@@ -40,7 +41,7 @@ hayhooks pipeline --help
 Check the installed version:
 
 ```bash
-hayhooks --version
+python -m pip show hayhooks
 ```
 
 ## Server Commands
@@ -67,6 +68,9 @@ hayhooks run --additional-python-path ./custom_code
 
 # Reload on changes (development)
 hayhooks run --reload
+
+# Serve MCP at /mcp and A2A at /a2a on the same port
+hayhooks run --with-mcp --with-a2a
 
 # Disable local trace inspection if it is not needed
 hayhooks run --without-tracing
@@ -95,8 +99,27 @@ connection pinned to one process or an external OTLP backend for aggregate histo
 | `--with-chainlit` | | Mount the embedded Chainlit UI | `false` |
 | `--chainlit-path` | | Chainlit mount path | `/chat` |
 | `--chainlit-custom-elements-dir` | | Directory of custom JSX elements | Unset |
+| `--with-mcp` | | Serve [MCP](mcp-support.md#serve-from-the-main-server) at `/mcp` | `false` |
+| `--with-a2a` | | Serve [A2A](a2a-support.md#serve-from-the-main-server) at `/a2a` | `false` |
 | `--with-monitoring/--without-monitoring` | | Authenticated durable execution indexing and collection routes | Enabled by settings (`true`) |
 | `--with-tracing/--without-tracing` | | Authenticated local trace API for terminal inspection | Enabled by settings (`true`) |
+
+### chat
+
+Chat with a deployed Agent or pipeline and inspect streamed tool arguments and results:
+
+```bash
+pip install 'hayhooks[chat]'
+hayhooks chat my-agent
+```
+
+`my-agent` must be a deployed wrapper with a chat-completion handler.
+The command uses `HAYHOOKS_HOST`, `HAYHOOKS_PORT`, and the existing HTTPS settings.
+Models and tools run on the server. **Escape** stops receiving the current response;
+server work may continue. Conversation history lasts for the current process.
+
+See the [terminal chat guide](terminal-chat.md) for keyboard controls, error recovery,
+and a filesystem Agent example.
 
 ### dashboard
 
@@ -177,7 +200,8 @@ See [index coverage and retention](../deployment/durable-operations.md#execution
 
 Standalone `hayhooks mcp run` and `hayhooks a2a run` servers do not expose the
 dashboard trace API. Their separate process buffers are not visible from a
-dashboard connected to the main HTTP server.
+dashboard connected to the main HTTP server. Use `hayhooks run --with-mcp --with-a2a`
+to inspect REST, OpenAI, MCP, and A2A traces together.
 
 `--once` prints one JSON status snapshot without Textual; `--json` requires
 `--once`. Adding `--pipeline NAME` also includes that deployment's execution page.
@@ -188,7 +212,9 @@ updates; resuming refreshes the view.
 
 ### mcp run
 
-Start the MCP server:
+> Deprecated: use `hayhooks run --with-mcp` instead.
+
+Start the standalone MCP server:
 
 ```bash
 # Start MCP server
@@ -209,7 +235,9 @@ hayhooks mcp run --host 0.0.0.0 --port 1417
 
 ### a2a run
 
-Start the A2A server, exposing deployed pipelines as [A2A agents](a2a-support.md):
+> Deprecated: use `hayhooks run --with-a2a` instead.
+
+Start the standalone A2A server, exposing deployed pipelines as [A2A agents](a2a-support.md):
 
 ```bash
 # Start A2A server
@@ -256,7 +284,7 @@ hayhooks pipeline deploy-files -n my_pipeline --skip-saving-files ./path/to/pipe
 
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
-| `--name` | `-n` | Pipeline name | Required |
+| `--name` | `-n` | Pipeline name | Directory name |
 | `--overwrite` | `-o` | Overwrite existing pipeline | `false` |
 | `--skip-saving-files` | | Don't save files to server | `false` |
 

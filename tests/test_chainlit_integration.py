@@ -1,7 +1,10 @@
+import json
 import logging
 import sys
+from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 import uvicorn
 
@@ -16,6 +19,11 @@ from hayhooks.server.utils.chainlit_utils import (
     mount_chainlit_app,
 )
 from hayhooks.settings import AppSettings
+
+
+@pytest.fixture(autouse=True)
+def fresh_staged_root(monkeypatch):
+    monkeypatch.setattr(chainlit_utils_mod, "_staged_root", None)
 
 
 @pytest.fixture
@@ -37,18 +45,10 @@ class TestIsChainlitAvailable:
         assert is_chainlit_available() is True
 
     def test_returns_false_when_not_installed(self, monkeypatch):
-        import builtins
-
-        original_import = builtins.__import__
-
-        def _import_mock(name, *args, **kwargs):
-            if name == "chainlit":
-                msg = "No module named 'chainlit'"
-                raise ImportError(msg)
-            return original_import(name, *args, **kwargs)
+        import importlib.util
 
         monkeypatch.delitem(sys.modules, "chainlit", raising=False)
-        monkeypatch.setattr(builtins, "__import__", _import_mock)
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "chainlit" else MagicMock())
         assert is_chainlit_available() is False
 
 
@@ -108,6 +108,143 @@ class TestMountChainlitApp:
         # Verify that public directory was mounted
         mounted_paths = {route.path for route in app.routes if hasattr(route, "path")}
         assert "/public" in mounted_paths, "Public directory should be mounted at /public"
+
+    def test_default_app_stages_root_before_importing_chainlit(
+        self, tmp_path, monkeypatch
+    ):
+        import builtins
+        import importlib.util
+        import os
+        import shutil
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        readonly_pkg_dir = tmp_path / "readonly_chainlit_app"
+        shutil.copytree(DEFAULT_CHAINLIT_APP_DIR, readonly_pkg_dir, ignore=shutil.ignore_patterns("__pycache__", ".files"))
+        custom_dir = tmp_path / "custom_elements"
+        custom_dir.mkdir()
+        (custom_dir / "CustomCard.jsx").write_text("export default function CustomCard() {}")
+
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP_DIR", readonly_pkg_dir)
+        monkeypatch.setattr(chainlit_utils_mod, "DEFAULT_CHAINLIT_APP", readonly_pkg_dir / "app.py")
+        monkeypatch.setattr(chainlit_utils_mod.settings, "chainlit_custom_elements_dir", str(custom_dir))
+        monkeypatch.delenv("CHAINLIT_APP_ROOT", raising=False)
+        monkeypatch.delitem(sys.modules, "chainlit", raising=False)
+        monkeypatch.delitem(sys.modules, "chainlit.utils", raising=False)
+
+        real_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *args, **kwargs: MagicMock() if name == "chainlit" else real_find_spec(name, *args, **kwargs),
+        )
+
+        observed_root_at_import: list[str | None] = []
+        mock_mount = MagicMock()
+        real_import = builtins.__import__
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+            if name in {"chainlit", "chainlit.utils"}:
+                observed_root_at_import.append(os.environ.get("CHAINLIT_APP_ROOT"))
+                fake_mod = MagicMock()
+                fake_mod.mount_chainlit = mock_mount
+                monkeypatch.setitem(sys.modules, name, fake_mod)
+                return fake_mod
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        public_dir = readonly_pkg_dir / "public"
+        elements_dir = public_dir / "elements"
+        for d in (elements_dir, public_dir, readonly_pkg_dir):
+            if d.exists():
+                d.chmod(0o555)
+
+        try:
+            assert is_chainlit_available() is True
+            assert observed_root_at_import == []
+
+            app = FastAPI()
+            mount_chainlit_app(app, path="/chat")
+
+            staged_root = Path(os.environ["CHAINLIT_APP_ROOT"])
+            assert observed_root_at_import == [str(staged_root)]
+            assert staged_root != readonly_pkg_dir
+            assert (staged_root / "public" / "elements" / "CustomCard.jsx").exists()
+            assert (staged_root / "public" / "theme.json").exists()
+            assert not (readonly_pkg_dir / "public" / "elements" / "CustomCard.jsx").exists()
+            mock_mount.assert_called_once_with(
+                app=app,
+                target=str(readonly_pkg_dir / "app.py"),
+                path="/chat",
+            )
+        finally:
+            for d in (readonly_pkg_dir, public_dir, elements_dir):
+                if d.exists():
+                    d.chmod(0o755)
+
+    def test_failed_mount_cleans_staged_dir_and_restores_env(self, tmp_path, monkeypatch):
+        import os
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        monkeypatch.setenv("CHAINLIT_APP_ROOT", "/original/root")
+        created_dirs: list[Path] = []
+        real_stage = chainlit_utils_mod._stage_default_chainlit_root
+
+        def tracking_stage() -> str:
+            staged = real_stage()
+            created_dirs.append(Path(staged))
+            return staged
+
+        monkeypatch.setattr(chainlit_utils_mod, "_stage_default_chainlit_root", tracking_stage)
+
+        failing_mount = MagicMock(side_effect=RuntimeError("mount exploded"))
+        fake_chainlit = MagicMock()
+        fake_chainlit_utils = MagicMock(mount_chainlit=failing_mount)
+        monkeypatch.setitem(sys.modules, "chainlit", fake_chainlit)
+        monkeypatch.setitem(sys.modules, "chainlit.utils", fake_chainlit_utils)
+        monkeypatch.delitem(sys.modules, "chainlit.config", raising=False)
+
+        with pytest.raises(RuntimeError, match="mount exploded"):
+            mount_chainlit_app(FastAPI(), path="/chat")
+
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+        assert os.environ["CHAINLIT_APP_ROOT"] == "/original/root"
+
+
+    def test_chainlit_imported_first_never_gets_hayhooks_files_in_its_root(self, tmp_path, monkeypatch):
+        import os
+        import types
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        cwd_root = tmp_path / "cwd"
+        cwd_root.mkdir()
+        custom_dir = tmp_path / "custom_elements"
+        custom_dir.mkdir()
+        (custom_dir / "CustomCard.jsx").write_text("export default function CustomCard() {}")
+        monkeypatch.setattr(chainlit_utils_mod.settings, "chainlit_custom_elements_dir", str(custom_dir))
+        monkeypatch.delenv("CHAINLIT_APP_ROOT", raising=False)
+        mock_mount = MagicMock()
+        monkeypatch.setitem(sys.modules, "chainlit", MagicMock())
+        monkeypatch.setitem(sys.modules, "chainlit.utils", MagicMock(mount_chainlit=mock_mount))
+        config = types.SimpleNamespace(APP_ROOT=str(cwd_root))
+        monkeypatch.setitem(sys.modules, "chainlit.config", config)
+
+        mount_chainlit_app(FastAPI(), path="/chat")
+
+        assert not (cwd_root / "public").exists()
+        staged_root = Path(os.environ["CHAINLIT_APP_ROOT"])
+        assert (staged_root / "public" / "elements" / "CustomCard.jsx").exists()
+
+        config.APP_ROOT = str(staged_root)
+        mount_chainlit_app(FastAPI(), path="/chat")
+        assert Path(os.environ["CHAINLIT_APP_ROOT"]) == staged_root
 
 
 class TestCreateAppWithUI:
@@ -308,3 +445,64 @@ class TestMergeCustomElements:
 
         assert "overrides built-in element" in caplog.text
         assert (elements_dir / "Existing.jsx").read_text() == "new version"
+
+
+async def test_default_app_shows_agent_tool_events(mock_chainlit_modules, monkeypatch):
+    import importlib
+
+    class FakeStep:
+        def __init__(self, name, type):  # noqa: A002
+            self.name, self.input, self.output, self.is_error, self.closed = name, None, None, None, False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            self.closed = True
+
+    sys.modules["chainlit"].Step = FakeStep
+    monkeypatch.delitem(sys.modules, "hayhooks.server.chainlit_app.app", raising=False)
+    app = importlib.import_module("hayhooks.server.chainlit_app.app")
+
+    state = {"current_step": None, "tool_steps": {}}
+    for event in [
+        {"type": "hayhooks.tool_call", "data": {"call_id": "a", "name": "read_file", "arguments": '{"path": "x"}'}},
+        {"type": "hayhooks.tool_call", "data": {"call_id": "b", "name": "list_files", "arguments": "{}"}},
+    ]:
+        await app.handle_open_webui_event(event, state)
+    read_step = state["tool_steps"]["a"]
+    await app.handle_open_webui_event(
+        {"type": "hayhooks.tool_result", "data": {"call_id": "a", "result": "missing", "error": True}}, state
+    )
+
+    assert (read_step.name, read_step.input, read_step.output) == ("read_file", '{"path": "x"}', "missing")
+    assert read_step.is_error and read_step.closed
+    assert list(state["tool_steps"]) == ["b"]
+
+    opened = []
+    monkeypatch.setattr(sys.modules["chainlit"], "Step", lambda *a, **k: opened.append(FakeStep(*a, **k)) or opened[-1])
+
+    class DroppedStream:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            event = {"type": "hayhooks.tool_call", "data": {"call_id": "c", "name": "search", "arguments": "{}"}}
+            yield "data: " + json.dumps({"event": event})
+            raise httpx.ReadError("connection dropped")
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        @asynccontextmanager
+        async def stream(self, *_args, **_kwargs):
+            yield DroppedStream()
+
+    monkeypatch.setattr(app.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(httpx.ReadError):
+        await app.stream_chat_completion("agent", [], MagicMock())
+    assert opened and all(step.closed for step in opened), "open tool steps close when the stream fails"

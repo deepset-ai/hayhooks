@@ -9,7 +9,7 @@ import random
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Generator, Mapping, MutableSet
+from collections.abc import Callable, Coroutine, Generator, Mapping, MutableSet, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -34,8 +34,7 @@ from hayhooks.durable.engine import (
 from hayhooks.durable.models import CheckpointEnvelope, ExecutionProgress, JsonValue, encode_json
 from hayhooks.durable.store import ExecutionStore, ExecutionStoreCorruptionError, ExecutionStoreError
 
-# Minimum spacing between background chunk flushes. The first chunk after a quiet interval flushes at once;
-# later ones wait up to this long, which bounds their display latency with push delivery to viewers.
+# Background flushes share these ticks. The first chunk after a quiet interval flushes at once.
 _CHUNK_FLUSH_SECONDS = 0.1
 # Checks within this long of the last store confirmation trust that control instead of sending a heartbeat.
 _CANCEL_CHECK_REUSE_SECONDS = 0.5
@@ -97,6 +96,7 @@ class _ClaimedExecution:
         *,
         confirmed_at: float,
         backoff: tuple[float, float] = (0.05, 5.0),
+        compact: Callable[[tuple[bytes, ...]], Sequence[bytes]] | None = None,
     ) -> None:
         if control.status is not ExecutionStatus.RUNNING or control.lease_owner != worker_id:
             raise ValueError("a claimed execution requires its running control and lease owner")
@@ -126,6 +126,7 @@ class _ClaimedExecution:
         self._chunk_wake_scheduled = False
         self._flush_lock = asyncio.Lock()
         self._chunk_drop_reported = False
+        self._compact = compact
         self._tasks: tuple[asyncio.Task[None], ...] = ()
         self._finished = False
         # Progress reported but not committed; its first sequence follows the confirmed control.
@@ -334,6 +335,23 @@ class _ClaimedExecution:
             if not self._chunks or not self.owned:
                 return
             chunks = tuple(self._chunks.popleft() for _ in range(len(self._chunks)))
+            if self._compact is not None:
+                try:
+                    compacted = tuple(self._compact(chunks))
+                except Exception as error:
+                    log.bind(run_id=self.control.run_id, exception_type=type(error).__name__).debug(
+                        "Durable chunk compaction failed; writing the chunks as buffered"
+                    )
+                else:
+                    max_bytes = self.store.config.max_stream_chunk_bytes
+                    if all(isinstance(chunk, bytes) and len(chunk) <= max_bytes for chunk in compacted):
+                        chunks = compacted
+                    else:
+                        log.bind(run_id=self.control.run_id).debug(
+                            "Durable chunk compaction returned invalid chunks; writing the chunks as buffered"
+                        )
+            if not chunks:
+                return
             try:
                 await self.store.append_chunks(
                     self.control.run_id,
@@ -361,7 +379,8 @@ class _ClaimedExecution:
                 self._chunks_buffered.clear()
                 self._chunk_wake_scheduled = False
             await self.flush_chunks()
-            await asyncio.sleep(_CHUNK_FLUSH_SECONDS)
+            # Every execution flushes on the same clock ticks, so the store sends their chunks in one batch.
+            await asyncio.sleep(_CHUNK_FLUSH_SECONDS - time.monotonic() % _CHUNK_FLUSH_SECONDS)
 
     async def _heartbeat_loop(self) -> None:
         delay = self.confirmed_at + self._heartbeat_interval - time.monotonic()
@@ -391,7 +410,6 @@ class DurableContext:
         self._checkpoint = checkpoint
         self._state = checkpoint.application_state.copy()
         self._resume_input = checkpoint.resume_input
-        self._resume_input_consumed = False
         self._operation_lock = asyncio.Lock()
         self._adapter = adapter
 
@@ -414,8 +432,8 @@ class DurableContext:
     @property
     def resume_input(self) -> JsonValue:
         """Consume the persisted resume value once in this local attempt."""
-        value = None if self._resume_input_consumed else self._resume_input
-        self._resume_input_consumed = True
+        value = self._resume_input
+        self._resume_input = None
         return value
 
     @property
@@ -580,7 +598,7 @@ class DurableContext:
                     self._checkpoint.adapter_checkpoint if adapter_checkpoint is None else adapter_checkpoint
                 ),
                 "application_state": dict(self._state if application_state is None else application_state),
-                "resume_input": None if self._resume_input_consumed else self._resume_input,
+                "resume_input": self._resume_input,
             }
         )
 

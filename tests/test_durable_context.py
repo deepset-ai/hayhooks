@@ -137,7 +137,8 @@ async def test_progress_buffer_keeps_only_configured_history(context_factory) ->
     ]
 
 
-async def test_suspend_and_resume_persist_one_reconstructable_checkpoint(context_factory) -> None:
+@pytest.mark.parametrize("resume_input", [{"approved": True}, False, 0, "", [], {}, None])
+async def test_suspend_and_resume_persist_one_reconstructable_checkpoint(context_factory, resume_input) -> None:
     store, create = context_factory
     context, _ = await create()
     context.state["step"] = 1
@@ -158,7 +159,7 @@ async def test_suspend_and_resume_persist_one_reconstructable_checkpoint(context
     assert decode_json(waiting.payloads[PayloadKind.WAIT], max_bytes=4_096)["kind"] == "approval"
     assert len(waiting.progress) == 1
 
-    resumed_snapshot = snapshot.model_copy(update={"resume_input": {"approved": True}})
+    resumed_snapshot = snapshot.model_copy(update={"resume_input": resume_input})
     await store.transition(
         context.execution_id,
         Resume(
@@ -170,7 +171,11 @@ async def test_suspend_and_resume_persist_one_reconstructable_checkpoint(context
     )
     resumed, claim = await create(context.execution_id, submit=False)
     assert resumed.attempt == 2
-    assert resumed.resume_input == {"approved": True}
+    await resumed.checkpoint()
+    unconsumed = await store.read(context.execution_id)
+    assert unconsumed is not None
+    assert decode_checkpoint(unconsumed.payloads[PayloadKind.CHECKPOINT]).resume_input == resume_input
+    assert resumed.resume_input == resume_input
     assert resumed.resume_input is None
 
     persisted = await store.read(context.execution_id)
@@ -185,7 +190,7 @@ async def test_suspend_and_resume_persist_one_reconstructable_checkpoint(context
         ),
         decode_checkpoint(persisted.payloads[PayloadKind.CHECKPOINT]),
     )
-    assert reconstructed.resume_input == {"approved": True}
+    assert reconstructed.resume_input == resume_input
 
     await resumed.checkpoint()
     persisted = await store.read(context.execution_id)
@@ -723,3 +728,53 @@ async def test_check_cancelled_reuses_a_recently_confirmed_control(context_facto
     with pytest.raises(DurableExecutionCancelledError):
         await context.check_cancelled()
     assert heartbeats == 1
+
+
+async def test_compact_chunks_merges_validates_and_skips_empty_flushes(context_factory, monkeypatch) -> None:
+    from hayhooks.durable.runtime import RuntimeConfig
+
+    with pytest.raises(TypeError, match="callable"):
+        RuntimeConfig(compact_chunks="not-callable")  # type: ignore[arg-type]
+
+    store, create = context_factory
+    context, _ = await create()
+    claim = context._claim
+    appended_batches: list[tuple[bytes, ...]] = []
+    real_append = store.append_chunks
+
+    async def recording_append(run_id, attempt, fence, worker_id, chunks):
+        appended_batches.append(tuple(chunks))
+        return await real_append(run_id, attempt, fence, worker_id, chunks)
+
+    monkeypatch.setattr(store, "append_chunks", recording_append)
+
+    claim._compact = lambda chunks: (b"".join(chunks),)
+    claim.buffer_chunk(b"hel")
+    claim.buffer_chunk(b"lo")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"hello",)
+
+    claim._compact = lambda _chunks: ("not-bytes",)  # type: ignore[return-value]
+    claim.buffer_chunk(b"a")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"a",)
+
+    claim._compact = lambda _chunks: (b"x" * (store.config.max_stream_chunk_bytes + 1),)
+    claim.buffer_chunk(b"b")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"b",)
+
+    def explode(_chunks):
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    claim._compact = explode
+    claim.buffer_chunk(b"c")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"c",)
+
+    calls_before_empty = len(appended_batches)
+    claim._compact = lambda _chunks: ()
+    claim.buffer_chunk(b"dropped")
+    await claim.flush_chunks()
+    assert len(appended_batches) == calls_before_empty

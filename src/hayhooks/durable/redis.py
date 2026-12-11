@@ -8,16 +8,19 @@ import hashlib
 import math
 import random
 import re
+import weakref
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from itertools import chain
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 from loguru import logger as log
 
 try:
-    from redis.exceptions import RedisError, ResponseError
+    from redis.asyncio import Redis
+    from redis.commands.core import AsyncScript
+    from redis.exceptions import NoScriptError, RedisError, ResponseError
 except ImportError as error:  # pragma: no cover - exercised by packaging checks
     raise RuntimeError("Redis durable storage requires `hayhooks[durable]`") from error
 
@@ -36,6 +39,7 @@ from hayhooks.durable.engine import (
     PayloadKind,
     ProgressEvent,
     RecoverExpiredLease,
+    Resume,
     TransitionPlan,
     became_terminal,
     decide,
@@ -46,7 +50,6 @@ from hayhooks.durable.engine import (
 from hayhooks.durable.store import (
     CHUNK_CURSOR_START,
     EXECUTION_CANDIDATE_LIMIT,
-    EXECUTION_CURSOR_STAMP_WIDTH,
     LEASE_COMMANDS,
     MAINTENANCE_BATCH_SIZE,
     MAINTENANCE_MAX_BATCHES,
@@ -64,6 +67,7 @@ from hayhooks.durable.store import (
     StoredExecution,
     StreamChunk,
     SubmissionResult,
+    _parse_creation_member,
     bind_store_command,
     chunk_read_count,
     creation_member,
@@ -205,7 +209,7 @@ if ARGV[4] ~= '' then
 end
 -- 4. Check each type-sensitive target before any mutation: Redis scripts have no rollback.
 -- HGETALL and HGET above already validate the control and capacity hashes.
-local checks = {RPUSH = 'LLEN', ZADD = 'ZCARD', ZREM = 'ZCARD'}
+local checks = {RPUSH = 'LLEN', ZADD = 'ZCARD', ZREM = 'ZCARD', HSET = 'HLEN'}
 local checked = {}
 local reset_streams = {}
 local probe = cursor
@@ -359,6 +363,9 @@ class RedisKeys:
     def chunks(self, run_id: str) -> str:
         return f"{self._execution(run_id)}:chunks"
 
+    def answers(self, run_id: str) -> str:
+        return f"{self._execution(run_id)}:answers"
+
     def payload(self, run_id: str, kind: PayloadKind) -> str:
         return f"{self._execution(run_id)}:{kind.value}"
 
@@ -447,9 +454,8 @@ class RedisExecutionStore:
     """
     Cross-process durable storage using Lua-guarded Redis commits.
 
-    Blocking stream reads hold a connection for up to their timeout, so hosts
-    that serve more than one viewer pass a separate ``viewer_client`` to keep
-    viewers from starving worker heartbeats of connections.
+    Pass a separate ``viewer_client`` to keep blocking reads from starving worker
+    heartbeats. Stores sharing that client and a deployment coalesce their reads.
     """
 
     def __init__(
@@ -479,7 +485,18 @@ class RedisExecutionStore:
         self._apply_script = redis.register_script(_NOW_LUA + _OWNED_LUA + _APPLY_LUA)
         self._heartbeat_script = redis.register_script(_NOW_LUA + _OWNED_LUA + _HEARTBEAT_LUA)
         self._append_chunks_script = redis.register_script(_NOW_LUA + _OWNED_LUA + _APPEND_CHUNKS_LUA)
+        self._chunk_appends = _ChunkAppends(redis, self._append_chunks_script)
+        self._chunk_readers: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _ChunkReader] = (
+            weakref.WeakKeyDictionary()
+        )
         self._clean_monitoring_script = redis.register_script(_CLEAN_MONITORING_LUA)
+
+    async def drain(self) -> None:
+        """Wait for background chunk append and shared reader tasks to finish."""
+        await self._chunk_appends.drain()
+        reader = self._chunk_readers.get(asyncio.get_running_loop())
+        if reader is not None:
+            await reader.drain()
 
     async def initialize(self) -> None:
         with _redis_errors():
@@ -561,21 +578,16 @@ class RedisExecutionStore:
         with _redis_errors():
             await self._cleanup_monitoring()
             index = self.keys.executions(query.scope)
+            after = query.after()
             members = await self.redis.zrangebylex(
-                index, f"({query.after()}" if query.after() else "-", "+", 0, EXECUTION_CANDIDATE_LIMIT + 1
+                index, f"({after}" if after else "-", "+", 0, EXECUTION_CANDIDATE_LIMIT + 1
             )
             # Invalid index members cannot be issued as cursors. Fail closed on index corruption.
             candidates = []
             for raw in members:
                 try:
                     member = _text(raw)
-                    ControlQuery(
-                        owner_id=query.owner_id,
-                        cursor=query.encode_cursor(member),
-                        status=query.status,
-                        revision=query.revision,
-                        search=query.search,
-                    )
+                    _parse_creation_member(member)
                     candidates.append(member)
                 except (ValueError, UnicodeError, TypeError) as error:
                     raise ExecutionStoreCorruptionError("invalid execution index member") from error
@@ -614,9 +626,7 @@ class RedisExecutionStore:
             try:
                 expiry = _text(raw_member)
                 scope, member = expiry.split(":", 1)
-                stamp, run_id = member.split(":", 1)
-                if len(stamp) != EXECUTION_CURSOR_STAMP_WIDTH or not stamp.isascii() or not stamp.isdigit():
-                    raise ValueError
+                run_id = _parse_creation_member(member)
                 keys.extend((self.keys.executions(scope), self.keys.control(run_id)))
                 args.extend((expiry, member))
             except (ValueError, TypeError, UnicodeError) as error:
@@ -751,18 +761,14 @@ class RedisExecutionStore:
             raise ValueError("stream chunk attempt must be a non-negative safe integer")
         for data in chunks:
             validate_payload_size("stream chunk", data, self.config.max_stream_chunk_bytes)
+        keys = [self.keys.control(run_id), self.keys.chunks(run_id)]
+        args = [worker_id, fence, attempt, self.config.lease_commit_safety_ms, self.config.max_stream_chunks, *chunks]
         with _redis_errors():
-            appended = await self._append_chunks_script(
-                keys=[self.keys.control(run_id), self.keys.chunks(run_id)],
-                args=[
-                    worker_id,
-                    fence,
-                    attempt,
-                    self.config.lease_commit_safety_ms,
-                    self.config.max_stream_chunks,
-                    *chunks,
-                ],
-            )
+            # A wrapper returned by register_script can add its own checks or arguments.
+            if isinstance(self._append_chunks_script, AsyncScript) and isinstance(self.redis, Redis):
+                appended = await self._chunk_appends.append(keys, args)
+            else:
+                appended = await self._append_chunks_script(keys=keys, args=args)
         if not appended:
             raise ExecutionLeaseLostError("execution is no longer owned by this worker fence")
 
@@ -791,9 +797,25 @@ class RedisExecutionStore:
         if not timeout > 0:
             raise ValueError("chunk wait timeout must be positive")
         key = self.keys.chunks(run_id)
+        count = chunk_read_count(self.config)
         with _redis_errors():
+            pool = getattr(self.redis, "connection_pool", None)
+            if (
+                isinstance(self.viewer, Redis)
+                and pool is not None
+                and self.viewer.connection_pool is not pool
+                and _same_server(self.viewer.connection_pool, pool)
+            ):
+                loop = asyncio.get_running_loop()
+                reader = self._chunk_readers.get(loop)
+                if reader is None:
+                    reader = _ChunkReader.shared(self.viewer, self.redis, self.keys.base, count)
+                    self._chunk_readers[loop] = reader
+                entries = await reader.wait(key, after, timeout)
+                if entries is not None:
+                    return self._decode_chunks(run_id, entries)
             async with self.viewer.pipeline(transaction=False) as pipe:
-                pipe.xread({key: after}, count=chunk_read_count(self.config), block=math.ceil(timeout * 1_000))
+                pipe.xread({key: after}, count=count, block=math.ceil(timeout * 1_000))
                 # Commands after a blocked XREAD run when it wakes, covering trimming during the wait.
                 if after != CHUNK_CURSOR_START:
                     pipe.xrange(key, min=after, max=after)
@@ -875,13 +897,19 @@ class RedisExecutionStore:
         member = (
             RedisKeys.lease_member(run_id, command.indexed_fence) if isinstance(command, RecoverExpiredLease) else None
         )
+        answer = command.answer_key if isinstance(command, Resume) else None
         for attempt in range(self._transaction_retries):
             async with self.redis.pipeline(transaction=False) as pipe:
                 pipe.hgetall(self.keys.control(run_id))
                 pipe.time()
                 if member is not None:
                     pipe.zscore(self.keys.lease_expiry, member)
+                # Read after the control: only a commit that changes the control records an answer, so a
+                # record newer than the control snapshot fails that commit's compare-and-set below.
+                if answer is not None:
+                    pipe.hget(self.keys.answers(run_id), answer)
                 values, now, *indexed = await pipe.execute(raise_on_error=False)
+            recorded = _recorded_answer(indexed.pop()) if answer is not None else None
             if isinstance(now, Exception):
                 raise now
             current = self._control(values, run_id)
@@ -891,7 +919,10 @@ class RedisExecutionStore:
                 if current is None:
                     raise ExecutionNotFoundError(f"execution '{run_id}' was not found")
                 now_ms = max(_milliseconds(now), current.updated_at_ms)
-                plan = decide(current, bind_store_command(command, now_ms, self.config))
+                bound = bind_store_command(command, now_ms, self.config)
+                if answer is not None:
+                    bound = replace(bound, recorded_digest=recorded)
+                plan = decide(current, bound)
             except (ExecutionNotFoundError, InvalidExecutionTransitionError):
                 if candidate_index is None:
                     raise
@@ -930,7 +961,7 @@ class RedisExecutionStore:
 
     async def _heartbeat(self, run_id: str, command: Heartbeat) -> TransitionPlan:
         """Renew a lease inside the owned guard; only the deadline and its index change."""
-        bind_store_command(command, 0, self.config)
+        validate_lease_duration(command.lease_duration_ms, self.config)
         values = await self._heartbeat_script(
             keys=[self.keys.control(run_id), self.keys.lease_expiry],
             args=[
@@ -988,6 +1019,11 @@ class RedisExecutionStore:
             commands.append(("HDEL", control_key, *removed_fields))
         commands.extend(("SET", self.keys.payload(run_id, write.kind), write.data) for write in plan.payload_writes)
         commands.extend(("DEL", self.keys.payload(run_id, kind)) for kind in plan.payload_deletes)
+        if plan.answer is not None:
+            # No expiry until the run ends: an answer must be remembered for as long as the run can wait again.
+            # shortcut: a run that ends under a worker without this code keeps its (small) answers hash without an
+            # expiry; upgrade every worker sharing the store to drop that leak.
+            commands.append(("HSET", self.keys.answers(run_id), plan.answer.key, plan.answer.digest))
         if plan.discard_progress:
             commands.append(("DEL", progress_key))
         elif plan.progress_events:
@@ -1051,6 +1087,7 @@ class RedisExecutionStore:
                     control_key,
                     progress_key,
                     *(self.keys.payload(run_id, kind) for kind in PayloadKind),
+                    self.keys.answers(run_id),
                     self.keys.idempotency(control.idempotency_digest),
                 )
             )
@@ -1140,6 +1177,344 @@ def _milliseconds(redis_time: tuple[int, int]) -> int:
     return int(seconds) * 1_000 + int(microseconds) // 1_000
 
 
+_MAX_APPEND_BATCH_CALLS = 64
+_MAX_APPEND_BATCH_BYTES = 1_000_000
+_MAX_SHARED_BLOCK_SECONDS = 15.0
+
+
+@dataclass
+class _ChunkAppend:
+    keys: list[str]
+    args: list[str | int | bytes]
+    size_bytes: int
+    reply: asyncio.Future[int]
+
+
+class _ChunkAppends:
+    def __init__(self, client: Any, script: Any) -> None:
+        self._client = client
+        self._script = script
+        self._pending: list[_ChunkAppend] = []
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def _schedule_flush(self) -> None:
+        # The task belongs to the batch. A cancelled caller must not strand the other appends.
+        task = asyncio.create_task(self._flush())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def append(self, keys: list[str], args: list[str | int | bytes]) -> int:
+        reply = asyncio.get_running_loop().create_future()
+        size_bytes = sum(len(item) for item in args if isinstance(item, bytes))
+        self._pending.append(_ChunkAppend(keys, args, size_bytes, reply))
+        if len(self._pending) == 1:
+            self._schedule_flush()
+        return await reply
+
+    async def drain(self) -> None:
+        while self._tasks:
+            await asyncio.wait(tuple(self._tasks))
+
+    def _pop_batch(self) -> list[_ChunkAppend]:
+        batch: list[_ChunkAppend] = []
+        total_bytes = 0
+        index = 0
+        while index < len(self._pending):
+            call = self._pending[index]
+            if call.reply.cancelled():
+                index += 1
+                continue
+            if batch and (
+                len(batch) >= _MAX_APPEND_BATCH_CALLS or total_bytes + call.size_bytes > _MAX_APPEND_BATCH_BYTES
+            ):
+                break
+            batch.append(call)
+            total_bytes += call.size_bytes
+            index += 1
+        del self._pending[:index]
+        return batch
+
+    async def _flush(self) -> None:
+        batch = self._pop_batch()
+        if self._pending:
+            self._schedule_flush()
+        try:
+            if len(batch) == 1:
+                call = batch[0]
+                result = await self._script(keys=call.keys, args=call.args)
+                if not call.reply.done():
+                    call.reply.set_result(result)
+            elif batch:
+                missing = await self._execute(batch)
+                if missing:
+                    await self._client.script_load(self._script.script)
+                    for call in await self._execute(missing):
+                        if not call.reply.done():
+                            call.reply.set_exception(NoScriptError("chunk append script is missing after reload"))
+        except asyncio.CancelledError:
+            for call in batch:
+                call.reply.cancel()
+            raise
+        except Exception as error:
+            for call in batch:
+                if not call.reply.done():
+                    call.reply.set_exception(error)
+
+    async def _execute(self, batch: list[_ChunkAppend]) -> list[_ChunkAppend]:
+        # A blocked reader wakes once after EXEC, even when several streams received entries.
+        async with self._client.pipeline(transaction=True) as pipe:
+            for call in batch:
+                pipe.evalsha(self._script.sha, len(call.keys), *call.keys, *call.args)
+            results = await pipe.execute(raise_on_error=False)
+        missing = []
+        for call, result in zip(batch, results, strict=True):
+            if call.reply.done():
+                continue
+            if isinstance(result, NoScriptError):
+                # Redis did not run this call, so sending it again cannot append duplicates.
+                missing.append(call)
+            elif isinstance(result, Exception):
+                call.reply.set_exception(result)
+            else:
+                call.reply.set_result(result)
+        return missing
+
+
+_StreamRows = list[tuple[bytes, dict[bytes, bytes]]]
+
+
+@dataclass
+class _ChunkWait:
+    cursor: str
+    replies: dict[asyncio.Future[_StreamRows | None], float]
+
+
+class _ChunkReader:
+    """Share one blocking read across current waits in a deployment's Redis hash slot."""
+
+    _readers: ClassVar[weakref.WeakValueDictionary[tuple[Any, ...], _ChunkReader]] = weakref.WeakValueDictionary()
+
+    def __init__(self, viewer: Redis, control: Any, count: int) -> None:
+        self._viewer = viewer
+        self._control = control
+        self._count = count
+        self._waits: dict[str, _ChunkWait] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._interrupts: set[asyncio.Task[None]] = set()
+        self._interrupted_generation = -1
+        self._generation = 0
+        self._reading = False
+        self._client_id: int | None = None
+        self._conn_writer_id: int | None = None
+        self._disabled = False
+
+    @classmethod
+    def shared(cls, viewer: Redis, control: Any, base: str, count: int) -> _ChunkReader:
+        key = (viewer, control, base, count, asyncio.get_running_loop())
+        reader = cls._readers.get(key)
+        if reader is None:
+            reader = cls._readers[key] = cls(viewer, control, count)
+        return reader
+
+    def _remove_reply(self, key: str, wait: _ChunkWait, reply: asyncio.Future[_StreamRows | None]) -> None:
+        wait.replies.pop(reply, None)
+        if not wait.replies and self._waits.get(key) is wait:
+            del self._waits[key]
+            if not self._waits:
+                self._wake()
+
+    async def wait(self, key: str, cursor: str, timeout: float) -> _StreamRows | None:
+        if self._disabled:
+            return None
+        wait = self._waits.get(key)
+        if wait is not None and wait.cursor != cursor:
+            # XREAD accepts one cursor per key. A viewer at a different position uses its own read.
+            return None
+        if wait is None:
+            wait = self._waits[key] = _ChunkWait(cursor, {})
+            self._wake()
+        loop = asyncio.get_running_loop()
+        reply = loop.create_future()
+        wait.replies[reply] = loop.time() + timeout
+        if self._task is None:
+            self._task = asyncio.create_task(self._read())
+        try:
+            return await asyncio.wait_for(reply, timeout)
+        except asyncio.TimeoutError:
+            self._remove_reply(key, wait, reply)
+            if cursor != CHUNK_CURSOR_START and not await self._control.xrange(key, min=cursor, max=cursor):
+                raise ChunkCursorExpiredError(cursor) from None
+            return []
+        finally:
+            self._remove_reply(key, wait, reply)
+
+    async def drain(self) -> None:
+        if not self._waits and self._task is not None and not self._task.done():
+            self._wake()
+        while (self._task is not None and not self._task.done() and not self._waits) or self._interrupts:
+            tasks: list[asyncio.Task[None]] = list(self._interrupts)
+            if self._task is not None and not self._task.done() and not self._waits:
+                tasks.append(self._task)
+            if not tasks:
+                return
+            await asyncio.wait(tasks)
+
+    def _wake(self) -> None:
+        if self._reading and self._interrupted_generation != self._generation:
+            self._interrupted_generation = self._generation
+            interrupt = asyncio.create_task(self._unblock(self._generation))
+            self._interrupts.add(interrupt)
+            interrupt.add_done_callback(self._finish_interrupt)
+
+    def _finish_interrupt(self, task: asyncio.Task[None]) -> None:
+        self._interrupts.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _unblock(self, generation: int) -> None:
+        while self._reading and self._generation == generation:
+            try:
+                if self._client_id is not None and await self._control.client_unblock(self._client_id):
+                    return
+            except ResponseError:
+                # Some hosts restrict CLIENT UNBLOCK. The ordinary blocking read still works there.
+                self._disabled = True
+                if self._task is not None:
+                    self._task.cancel()
+                return
+            except (RedisError, RuntimeError):
+                return
+            # CLIENT ID can return just before the server starts blocking on XREAD.
+            await asyncio.sleep(0.005)
+
+    def _block_ms(self, waits: dict[str, _ChunkWait], connection: Any) -> int:
+        now = asyncio.get_running_loop().time()
+        deadlines = [deadline for wait in waits.values() for deadline in wait.replies.values()]
+        remaining = min(_MAX_SHARED_BLOCK_SECONDS, max(0.001, min(deadlines) - now)) if deadlines else 0.05
+        socket_timeout = getattr(connection, "socket_timeout", None)
+        if isinstance(socket_timeout, int | float) and socket_timeout > 0:
+            # Redis expires a block on its next tick, up to 1/hz late (100ms by default), so leave half for that.
+            remaining = min(remaining, socket_timeout / 2)
+        return max(1, math.ceil(remaining * 1_000))
+
+    async def _read(self) -> None:
+        try:
+            while self._waits:
+                async with self._viewer.client() as client:
+                    connection = client.connection
+                    assert connection is not None
+                    try:
+                        while self._waits:
+                            waits = self._waits.copy()
+                            try:
+                                await self._read_once(connection, waits)
+                            except ResponseError:
+                                self._finish_waits(waits)
+                                raise
+                            except asyncio.CancelledError:
+                                self._finish_waits(waits)
+                                raise
+                            except Exception as error:
+                                self._finish_waits(waits, error)
+                                raise
+                    except BaseException:
+                        await connection.disconnect()
+                        raise
+                    finally:
+                        self._client_id = None
+                        self._conn_writer_id = None
+        except ResponseError:
+            # Waits that joined during the failed read fall back to their own read.
+            self._finish_waits(self._waits.copy())
+        except asyncio.CancelledError:
+            self._finish_waits(self._waits.copy())
+            raise
+        except Exception as error:
+            self._finish_waits(self._waits.copy(), error)
+        finally:
+            self._task = None
+
+    def _finish_waits(self, waits: dict[str, _ChunkWait], error: Exception | None = None) -> None:
+        for key, wait in waits.items():
+            for reply in tuple(wait.replies):
+                if not reply.done():
+                    if error is None:
+                        reply.set_result(None)
+                    else:
+                        reply.set_exception(error)
+                wait.replies.pop(reply, None)
+            if not wait.replies and self._waits.get(key) is wait:
+                del self._waits[key]
+
+    async def _read_once(self, connection: Any, waits: dict[str, _ChunkWait]) -> None:
+        if not connection.is_connected:
+            self._client_id = None
+            self._conn_writer_id = None
+            await connection.connect()
+        writer_id = id(getattr(connection, "_writer", None))
+        if writer_id != self._conn_writer_id:
+            self._client_id = None
+            self._conn_writer_id = writer_id
+        check = [(key, wait.cursor) for key, wait in waits.items() if wait.cursor != CHUNK_CURSOR_START]
+        need_client_id = self._client_id is None
+        commands: list[tuple[Any, ...]] = [("CLIENT", "ID")] if need_client_id else []
+        commands.append(
+            (
+                "XREAD",
+                "COUNT",
+                self._count,
+                "BLOCK",
+                self._block_ms(waits, connection),
+                "STREAMS",
+                *waits,
+                *(wait.cursor for wait in waits.values()),
+            )
+        )
+        # Check cursors after XREAD wakes to detect trimming that happened during the wait.
+        commands.extend(("XRANGE", key, cursor, cursor) for key, cursor in check)
+        self._generation += 1
+        self._reading = True
+        try:
+            await connection.send_packed_command(connection.pack_commands(commands))
+            if need_client_id:
+                try:
+                    self._client_id = int(await connection.read_response())
+                except ResponseError:
+                    self._disabled = True
+                    raise
+            streams = await connection.read_response()
+            expired = {key for key, _ in check if not await connection.read_response()}
+        finally:
+            self._reading = False
+        streams = dict(streams or ())
+        for key, wait in waits.items():
+            rows = streams.get(key.encode())
+            if self._waits.get(key) is not wait or (not rows and key not in expired):
+                continue
+            del self._waits[key]
+            entries = (
+                [(entry, dict(zip(values[::2], values[1::2], strict=True))) for entry, values in rows] if rows else []
+            )
+            for reply in tuple(wait.replies):
+                if reply.done():
+                    continue
+                if key in expired:
+                    reply.set_exception(ChunkCursorExpiredError(wait.cursor))
+                else:
+                    reply.set_result(entries)
+
+
+def _same_server(first: Any, second: Any) -> bool:
+    """Whether two pools reach one server: client ids, and so CLIENT UNBLOCK, are per server."""
+
+    def address(pool: Any) -> tuple[Any, ...]:
+        kwargs = getattr(pool, "connection_kwargs", None) or {}
+        names = (kwargs.get("host"), kwargs.get("port"), kwargs.get("path"))
+        return (*names, getattr(pool, "service_name", None), getattr(pool, "is_master", None))
+
+    return address(first) == address(second)
+
+
 def _validate_client(client: Any) -> None:
     pool = getattr(client, "connection_pool", None)
     encoder = pool.get_encoder() if pool is not None and hasattr(pool, "get_encoder") else None
@@ -1212,6 +1587,15 @@ def _decode_progress(raw_progress: Any, control: ExecutionControl) -> tuple[Prog
     ):
         raise ExecutionProgressCorruptionError("progress sequence contradicts control state")
     return tuple(progress)
+
+
+def _recorded_answer(reply: object) -> str | None:
+    """Decode one answer record read beside a control snapshot."""
+    if isinstance(reply, Exception):
+        if _wrong_type(reply):
+            raise ExecutionStoreCorruptionError("stored answer keys have an invalid type")
+        raise reply
+    return None if reply is None else _text(cast(bytes, reply))
 
 
 def _wrong_type(reply: object) -> bool:

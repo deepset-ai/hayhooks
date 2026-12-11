@@ -26,6 +26,7 @@ This directory contains various examples demonstrating different use cases and f
 | [shared_code_between_wrappers](./shared_code_between_wrappers/) | Code sharing between pipeline wrappers | • Shared library imports<br/>• HAYHOOKS_ADDITIONAL_PYTHON_PATH<br/>• Multiple deployment strategies<br/>• Code reusability | Organizing complex projects with multiple pipelines that share common functionality |
 | [durable_execution](./durable_execution/) | Durable Pipeline served in durable mode | • `HAYHOOKS_DURABLE_MODE`<br/>• Checkpoint and retry<br/>• Typed approval and resume<br/>• Cancellation and SSE | Running long Pipelines detached from the request, with restart recovery |
 | [durable_chat_with_website](./durable_chat_with_website/) | Durable website Q&A served in durable mode | • Fetch checkpoint<br/>• Reconnectable SSE with `Last-Event-ID`<br/>• Bounded display chunks | Resuming network-bound work after a restart without repeating completed fetches |
+| [support_agent](./pipeline_wrappers/support_agent/) | One backend Agent served across REST, `hayhooks chat`, MCP, and A2A | • `hayhooks run --with-mcp --with-a2a`<br/>• `stream_agent_chat` tool cards<br/>• Custom `a2a_card` and MCP tool schema | Deploying one Agent once and reaching it over every protocol on one port |
 
 ## Programmatic examples
 
