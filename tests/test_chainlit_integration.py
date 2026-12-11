@@ -21,6 +21,11 @@ from hayhooks.server.utils.chainlit_utils import (
 from hayhooks.settings import AppSettings
 
 
+@pytest.fixture(autouse=True)
+def fresh_staged_root(monkeypatch):
+    monkeypatch.setattr(chainlit_utils_mod, "_staged_root", None)
+
+
 @pytest.fixture
 def mock_chainlit_modules(monkeypatch):
     """Inject fake chainlit modules into sys.modules so local imports succeed."""
@@ -209,6 +214,37 @@ class TestMountChainlitApp:
         assert len(created_dirs) == 1
         assert not created_dirs[0].exists()
         assert os.environ["CHAINLIT_APP_ROOT"] == "/original/root"
+
+
+    def test_chainlit_imported_first_never_gets_hayhooks_files_in_its_root(self, tmp_path, monkeypatch):
+        import os
+        import types
+        from pathlib import Path
+
+        from fastapi import FastAPI
+
+        cwd_root = tmp_path / "cwd"
+        cwd_root.mkdir()
+        custom_dir = tmp_path / "custom_elements"
+        custom_dir.mkdir()
+        (custom_dir / "CustomCard.jsx").write_text("export default function CustomCard() {}")
+        monkeypatch.setattr(chainlit_utils_mod.settings, "chainlit_custom_elements_dir", str(custom_dir))
+        monkeypatch.delenv("CHAINLIT_APP_ROOT", raising=False)
+        mock_mount = MagicMock()
+        monkeypatch.setitem(sys.modules, "chainlit", MagicMock())
+        monkeypatch.setitem(sys.modules, "chainlit.utils", MagicMock(mount_chainlit=mock_mount))
+        config = types.SimpleNamespace(APP_ROOT=str(cwd_root))
+        monkeypatch.setitem(sys.modules, "chainlit.config", config)
+
+        mount_chainlit_app(FastAPI(), path="/chat")
+
+        assert not (cwd_root / "public").exists()
+        staged_root = Path(os.environ["CHAINLIT_APP_ROOT"])
+        assert (staged_root / "public" / "elements" / "CustomCard.jsx").exists()
+
+        config.APP_ROOT = str(staged_root)
+        mount_chainlit_app(FastAPI(), path="/chat")
+        assert Path(os.environ["CHAINLIT_APP_ROOT"]) == staged_root
 
 
 class TestCreateAppWithUI:

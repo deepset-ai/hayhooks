@@ -22,6 +22,8 @@ from hayhooks.settings import settings
 # Path to the default Chainlit app directory and file
 DEFAULT_CHAINLIT_APP_DIR = Path(__file__).parent.parent / "chainlit_app"
 DEFAULT_CHAINLIT_APP = DEFAULT_CHAINLIT_APP_DIR / "app.py"
+# The writable copy of the default app this process staged and Chainlit now reads.
+_staged_root: str | None = None
 
 
 def is_chainlit_available() -> bool:
@@ -121,15 +123,17 @@ def _stage_default_chainlit_root() -> str:
     return str(staged_root)
 
 
-def _active_staged_chainlit_root() -> str | None:
+def _default_app_root() -> tuple[str, str | None]:
+    """Return the staged root for the default app, and the same root again if this call created it."""
+    # Chainlit reads CHAINLIT_APP_ROOT once, when chainlit.config is first imported.
     config_mod = sys.modules.get("chainlit.config")
-    active_root = getattr(config_mod, "APP_ROOT", None) if config_mod is not None else None
-    if not isinstance(active_root, str | os.PathLike):
-        return None
-    root_path = Path(active_root)
-    if root_path.is_dir() and root_path.resolve() != DEFAULT_CHAINLIT_APP_DIR.resolve():
-        return str(root_path)
-    return None
+    active_root = getattr(config_mod, "APP_ROOT", None)
+    if _staged_root is not None and (config_mod is None or active_root == _staged_root):
+        return _staged_root, None
+    if config_mod is not None:
+        log.warning("Chainlit was imported before Hayhooks mounted it, so it reads its config from '{}'", active_root)
+    staged_root = _stage_default_chainlit_root()
+    return staged_root, staged_root
 
 
 def _restore_chainlit_root_env(previous_root: str | None) -> None:
@@ -173,17 +177,13 @@ def mount_chainlit_app(
         msg = f"Chainlit app file not found: {target_path}"
         raise FileNotFoundError(msg)
 
+    global _staged_root  # noqa: PLW0603
     is_default_app = target_path.parent.resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve()
     previous_root = os.environ.get("CHAINLIT_APP_ROOT")
     created_staged_root: str | None = None
     try:
         if is_default_app:
-            existing_root = _active_staged_chainlit_root()
-            if existing_root is not None:
-                app_root = existing_root
-            else:
-                created_staged_root = _stage_default_chainlit_root()
-                app_root = created_staged_root
+            app_root, created_staged_root = _default_app_root()
         else:
             app_root = str(target_path.parent)
             _seed_public_assets(app_root)
@@ -209,6 +209,8 @@ def mount_chainlit_app(
             log.debug("Mounted Chainlit public directory at '/public'")
 
         mount_chainlit(app=app, target=target_str, path=path)
+        if created_staged_root is not None:
+            _staged_root = created_staged_root
     except BaseException:
         _restore_chainlit_root_env(previous_root)
         if created_staged_root is not None:
