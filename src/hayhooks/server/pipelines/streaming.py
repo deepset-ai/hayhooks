@@ -452,6 +452,17 @@ def _execute_pipeline_in_thread(
         _SYNC_STREAMING_QUEUE.reset(token)
 
 
+def _drain_external_queue_sync(
+    external_event_queue: Queue[StreamingChunk | PipelineEvent | str | dict[str, Any]],
+) -> Generator[StreamingChunk | PipelineEvent | str | dict[str, Any], None, None]:
+    """Yields everything currently in the external queue without blocking."""
+    while True:
+        try:
+            yield external_event_queue.get_nowait()
+        except Empty:
+            break
+
+
 def _stream_chunks_from_queue_sync(
     internal_queue: Queue[StreamingChunk | Exception | None],
     external_event_queue: Queue[StreamingChunk | PipelineEvent | str | dict[str, Any]] | None = None,
@@ -473,12 +484,7 @@ def _stream_chunks_from_queue_sync(
     while not pipeline_done:
         # Process items from external queue first (non-blocking)
         if external_event_queue is not None:
-            while True:
-                try:
-                    external_item = external_event_queue.get_nowait()
-                    yield external_item
-                except Empty:
-                    break
+            yield from _drain_external_queue_sync(external_event_queue)
 
         # Process items from internal queue (with small timeout to allow checking external queue)
         try:
@@ -493,6 +499,10 @@ def _stream_chunks_from_queue_sync(
             # No item available, continue polling
             # The queue.get timeout already prevents CPU spinning
             pass
+
+    # Events queued after the last drain at the top of the loop would otherwise be lost
+    if external_event_queue is not None:
+        yield from _drain_external_queue_sync(external_event_queue)
 
 
 def _cleanup_pipeline_sync(thread: threading.Thread) -> None:
