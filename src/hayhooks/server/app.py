@@ -1,27 +1,20 @@
-import os
 import socket
 import sys
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import Context, copy_context
 from functools import lru_cache
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-# Set CHAINLIT_APP_ROOT before any Chainlit imports (must be done before import)
-# ruff: noqa: E402
-
-_chainlit_app_dir = Path(__file__).parent / "chainlit_app"
-if _chainlit_app_dir.exists():
-    os.environ.setdefault("CHAINLIT_APP_ROOT", str(_chainlit_app_dir))
-
 from fastapi import FastAPI
 from fastapi.concurrency import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from starlette.routing import Match, Mount, compile_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hayhooks.dashboard_auth import LOCAL_HOSTS, local_dashboard_token
 from hayhooks.server.exceptions import PipelineModeError
@@ -277,12 +270,14 @@ def deploy_pipelines(app: FastAPI, pipelines_dir: PathLike | str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     runtime = app.state.durable_runtime
+    mcp_session_manager = app.state.mcp_session_manager
     try:
         if not app.state.durable_mode and settings.pipelines_dir:
             deploy_pipelines(app, settings.pipelines_dir)
         if runtime is not None:
             await runtime.start()
-        yield
+        async with mcp_session_manager.run() if mcp_session_manager is not None else nullcontext():
+            yield
     finally:
         if runtime is not None:
             try:
@@ -297,6 +292,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 async with AsyncExitStack() as clients:
                     for client in app.state.durable_redis_clients:
                         clients.push_async_callback(client.aclose)
+
+
+class RootPathPrefixMiddleware:
+    """
+    Prefix request paths that arrive without the root path, as uvicorn's ``--root-path`` does.
+
+    Behind a proxy that strips the prefix, plain routes still match ``/mcp/status``,
+    but mounts only match ``/api/mcp/status``.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            root_path, path = scope.get("root_path", ""), scope["path"]
+            if root_path and path != root_path and not path.startswith(f"{root_path}/"):
+                scope = {**scope, "path": f"{root_path}{path}"}
+        await self.app(scope, receive, send)
 
 
 @lru_cache(maxsize=1)
@@ -362,7 +376,8 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
         "version": get_package_version(),
     }
 
-    if root_path := settings.root_path:
+    # A trailing slash would make Starlette skip every mount, e.g. "/" + "/mcp" becomes "//mcp".
+    if root_path := settings.root_path.rstrip("/"):
         app_params["root_path"] = root_path
 
     app = FastAPI(**app_params)
@@ -371,6 +386,9 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     app.state.durable_runtime = None
     app.state.durable_redis_clients = ()
     app.state.durable_health = None
+    app.state.mcp_session_manager = None
+    app.state.mcp_enabled = False
+    app.state.a2a_enabled = False
     app.state.monitoring_enabled = settings.monitoring_enabled
     app.state.dashboard_token = None
     if (
@@ -385,6 +403,7 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     app.state.durable_store = settings.durable_store
 
     app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(RootPathPrefixMiddleware)
 
     # Check CORS settings before adding middleware
     check_cors_settings()
@@ -403,7 +422,7 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     # Include all routers
     app.include_router(status_router)
     app.include_router(draw_router)
-    if not durable_mode:
+    if not durable_mode and settings.runtime_deploy_enabled:
         app.include_router(deploy_router)
         app.include_router(undeploy_router)
     app.include_router(create_openai_router(pipeline_registry))
@@ -413,6 +432,17 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     # Mount Chainlit UI if enabled
     if settings.chainlit_enabled:
         _mount_chainlit_ui(app)
+
+    if settings.mcp_enabled:
+        from hayhooks.server.utils.mcp_utils import mount_mcp_app
+
+        app.state.mcp_session_manager = mount_mcp_app(app, pipeline_registry, path=settings.mcp_path)
+        app.state.mcp_enabled = app.state.mcp_session_manager is not None
+
+    if settings.a2a_enabled:
+        from hayhooks.server.utils.a2a_utils import mount_a2a_app
+
+        app.state.a2a_enabled = mount_a2a_app(app, pipeline_registry, path=settings.a2a_path)
 
     if durable_mode:
         _add_immutable_pipelines(app, pipeline_registry)

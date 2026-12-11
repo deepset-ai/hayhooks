@@ -1302,6 +1302,26 @@ async def test_runtime_close_closes_deployments_concurrently(deployment_factory,
     await asyncio.wait_for(runtime.wait_drained(), 1)
 
 
+async def test_close_keeps_its_deadline_when_the_store_drain_hangs(deployment_factory, monkeypatch) -> None:
+    store = MemoryExecutionStore("jobs", config=StoreConfig(lease_commit_safety_ms=10))
+    release = asyncio.Event()
+
+    async def hung_drain() -> None:
+        await release.wait()
+
+    monkeypatch.setattr(store, "drain", hung_drain, raising=False)
+    deployment = await deployment_factory(
+        store=store, config=RuntimeConfig(poll_interval_seconds=0.01, shutdown_grace_seconds=0.1)
+    )
+
+    await asyncio.wait_for(deployment.close(), timeout=1)
+    drained = asyncio.create_task(deployment.wait_drained())
+    await asyncio.sleep(0.05)
+    assert not drained.done()
+    release.set()
+    await asyncio.wait_for(drained, timeout=1)
+
+
 async def test_wait_drained_requires_closed_admission(deployment_factory) -> None:
     deployment = await deployment_factory()
 
@@ -1675,7 +1695,7 @@ async def test_cancelled_async_work_keeps_ownership_until_it_exits(deployment_fa
         return Result(value=request.value)
 
     deployment = await deployment_factory(
-        runner, config=RuntimeConfig(poll_interval_seconds=0.005, lease_duration_ms=300, shutdown_grace_seconds=0)
+        runner, config=RuntimeConfig(poll_interval_seconds=0.005, lease_duration_ms=900, shutdown_grace_seconds=0)
     )
     run_id = (await deployment.submit({"value": 1})).control.run_id
     await asyncio.wait_for(started.wait(), timeout=1)
@@ -1684,7 +1704,7 @@ async def test_cancelled_async_work_keeps_ownership_until_it_exits(deployment_fa
         await asyncio.wait_for(deployment.close(), timeout=1)
         await asyncio.wait_for(cancelled.wait(), timeout=1)
         drain = asyncio.create_task(deployment.wait_drained())
-        await asyncio.sleep(0.4)  # Retained work must keep heartbeating beyond the initial lease.
+        await asyncio.sleep(1.4)  # Past the last pre-close heartbeat plus a full lease: renewals must keep the claim.
         await asyncio.wait_for(deployment.close(), timeout=1)
         assert not drain.done()
         assert (await deployment.get(run_id)).control.status is ExecutionStatus.RUNNING

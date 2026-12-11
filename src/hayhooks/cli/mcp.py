@@ -1,4 +1,5 @@
 import sys
+import warnings
 from typing import Annotated
 
 import typer
@@ -23,12 +24,10 @@ def run(  # noqa: PLR0913
     json_response: Annotated[
         bool, typer.Option("--json-response", "-j", help="Enable JSON responses instead of SSE streams")
     ] = False,
-    debug: Annotated[
-        bool, typer.Option("--debug", "-d", help="If true, tracebacks should be returned on errors")
-    ] = False,
+    debug: Annotated[bool, typer.Option("--debug", help="If true, tracebacks should be returned on errors")] = False,
 ) -> None:
     """
-    Run the MCP server.
+    Run the standalone MCP server (deprecated: use 'hayhooks run --with-mcp').
     """
     # Lazy imports of settings, logger and uvicorn
     import uvicorn
@@ -38,6 +37,10 @@ def run(  # noqa: PLR0913
     from hayhooks.server.utils.deploy_utils import deploy_pipelines
     from hayhooks.server.utils.mcp_utils import create_mcp_server, create_starlette_app
     from hayhooks.settings import settings
+
+    deprecation_msg = "'hayhooks mcp run' is deprecated; use 'hayhooks run --with-mcp' instead."
+    warnings.warn(deprecation_msg, DeprecationWarning, stacklevel=2)
+    log.warning(deprecation_msg)
 
     mcp_import.check()
 
@@ -49,6 +52,8 @@ def run(  # noqa: PLR0913
     settings.mcp_host = host
     settings.mcp_port = port
     settings.pipelines_dir = pipelines_dir
+    if debug:
+        settings.show_tracebacks = True
 
     if additional_python_path:
         settings.additional_python_path = additional_python_path

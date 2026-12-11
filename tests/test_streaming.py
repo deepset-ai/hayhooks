@@ -754,3 +754,367 @@ async def test_on_reasoning_callback_invoked(create_mock_agent, use_async):
     events = [c for c in chunks if isinstance(c, PipelineEvent)]
     assert len(events) == 1
     assert events[0].type == "status"
+
+
+@component
+class _AsyncCallbackTestComponent:
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        component.set_output_types(self, result=str)
+
+    def run(self, streaming_callback: Any | None = None) -> dict[str, str]:
+        msg = "expected run_async"
+        raise AssertionError(msg)
+
+    async def run_async(self, streaming_callback: Any | None = None) -> dict[str, str]:
+        return await self._handler(streaming_callback)
+
+
+async def test_async_streaming_chunk_from_a_tool_thread_arrives_while_the_tool_blocks():
+    # ToolInvoker.run_async with streaming passthrough runs tools in a thread pool under a copied context.
+    def tool(streaming_callback: Any) -> None:
+        time.sleep(0.2)
+        asyncio.run(streaming_callback(StreamingChunk(content="from_tool", index=0)))
+        time.sleep(1.0)
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        context = contextvars.copy_context()
+        await asyncio.get_running_loop().run_in_executor(None, context.run, tool, streaming_callback)
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+    gen = async_streaming_generator(pipe)
+
+    started = time.monotonic()
+    # A short wait_for timeout would itself wake the loop, so time the delivery instead.
+    first = await asyncio.wait_for(anext(gen), timeout=5)
+    assert time.monotonic() - started < 0.6
+    assert isinstance(first, StreamingChunk)
+    assert first.content == "from_tool"
+    assert [item async for item in gen] == []
+
+
+async def test_async_streaming_external_queue_drains_trailing_events():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        await streaming_callback(StreamingChunk(content="last", index=0))
+        await asyncio.sleep(0)
+        await external_queue.put({"type": "trailing"})
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    items = [item async for item in async_streaming_generator(pipe, external_event_queue=external_queue)]
+
+    assert any(isinstance(i, StreamingChunk) and i.content == "last" for i in items)
+    assert {"type": "trailing"} in items
+
+
+async def test_async_streaming_external_queue_zero_chunks():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        await external_queue.put({"type": "only_external"})
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    items = [item async for item in async_streaming_generator(pipe, external_event_queue=external_queue)]
+
+    assert items == [{"type": "only_external"}]
+
+
+async def test_async_streaming_external_queue_yields_during_idle_wait():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        entered.set()
+        await release.wait()
+        await streaming_callback(StreamingChunk(content="after_wait", index=0))
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    gen = async_streaming_generator(pipe, external_event_queue=external_queue)
+    first_item_task = asyncio.create_task(anext(gen))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    await external_queue.put({"type": "status", "step": 1})
+    await external_queue.put({"type": "status", "step": 2})
+
+    assert await asyncio.wait_for(first_item_task, timeout=1.0) == {"type": "status", "step": 1}
+    assert await asyncio.wait_for(anext(gen), timeout=1.0) == {"type": "status", "step": 2}
+
+    release.set()
+    remaining = [item async for item in gen]
+    assert len(remaining) == 1
+    assert isinstance(remaining[0], StreamingChunk)
+    assert remaining[0].content == "after_wait"
+
+
+@component
+class _AnnouncesFromWorkerThreadThenBlocks:
+    def __init__(self, queue: asyncio.Queue[Any]) -> None:
+        self._queue = queue
+
+    @component.output_types(result=str)
+    def run(self, streaming_callback: Any | None = None) -> dict[str, str]:
+        time.sleep(0.2)
+        self._queue.put_nowait({"type": "approval_request"})
+        time.sleep(1.0)
+        return {"result": "ok"}
+
+
+async def test_async_streaming_external_event_from_a_worker_thread_arrives_while_the_pipeline_blocks():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+    pipe = AsyncPipeline()
+    pipe.add_component("strategy", _AnnouncesFromWorkerThreadThenBlocks(external_queue))
+    gen = async_streaming_generator(pipe, external_event_queue=external_queue, allow_sync_streaming_callbacks=True)
+
+    started = time.monotonic()
+    assert await asyncio.wait_for(anext(gen), timeout=5) == {"type": "approval_request"}
+    assert time.monotonic() - started < 0.6
+    assert [item async for item in gen] == []
+
+
+@pytest.mark.parametrize("shield_pipeline_task", [False, True], ids=["cancel", "shield"])
+async def test_async_streaming_external_queue_early_close_stops_draining(blocking_mock_agent, shield_pipeline_task):
+    mock_agent, release, cancelled, completed = blocking_mock_agent
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    gen = async_streaming_generator(
+        mock_agent,
+        pipeline_run_args={"messages": []},
+        external_event_queue=external_queue,
+        shield_pipeline_task=shield_pipeline_task,
+    )
+
+    first = await anext(gen)
+    assert isinstance(first, StreamingChunk)
+    assert first.content == "First chunk"
+
+    await gen.aclose()
+    await external_queue.put("after_close")
+    await asyncio.sleep(0)
+    assert external_queue.qsize() == 1
+
+    if shield_pipeline_task:
+        assert not cancelled.is_set()
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=1.0)
+    else:
+        assert cancelled.is_set()
+        assert not completed.is_set()
+
+
+async def test_async_streaming_external_queue_drains_before_raising_exception():
+    from haystack.core.errors import PipelineRuntimeError
+
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        await streaming_callback(StreamingChunk(content="before_error", index=0))
+        await external_queue.put({"type": "before_error_event"})
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    received: list[Any] = []
+    with pytest.raises(PipelineRuntimeError, match="boom"):
+        async for item in async_streaming_generator(pipe, external_event_queue=external_queue):
+            received.append(item)  # noqa: PERF401
+
+    assert any(isinstance(i, StreamingChunk) and i.content == "before_error" for i in received)
+    assert {"type": "before_error_event"} in received
+
+
+@component
+class _BurstSyncOnlyGenerator:
+    @component.output_types(replies=list[str])
+    def run(self, stream_id: int, count: int, streaming_callback: Any | None = None) -> dict[str, Any]:
+        if streaming_callback:
+            for idx in range(count):
+                streaming_callback(StreamingChunk(content=f"{stream_id}:{idx}", index=idx))
+        return {"replies": [f"done-{stream_id}"]}
+
+
+async def test_async_streaming_hybrid_mode_preserves_all_chunks_under_concurrency():
+    chunk_count = 20
+
+    async def run_one(stream_id: int) -> list[str]:
+        pipe = AsyncPipeline()
+        pipe.add_component("llm", _BurstSyncOnlyGenerator())
+        gen = async_streaming_generator(
+            pipe,
+            pipeline_run_args={"llm": {"stream_id": stream_id, "count": chunk_count}},
+            allow_sync_streaming_callbacks=True,
+        )
+        return [item.content async for item in gen if isinstance(item, StreamingChunk)]
+
+    results = await asyncio.gather(*(run_one(i) for i in range(20)))
+    for stream_id, contents in enumerate(results):
+        assert contents == [f"{stream_id}:{idx}" for idx in range(chunk_count)]
+
+
+async def test_async_streaming_concurrent_external_queues_isolated():
+    async def run_one(stream_id: int) -> tuple[list[str], list[dict[str, Any]]]:
+        external_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+        async def handler(streaming_callback: Any) -> dict[str, str]:
+            for idx in range(10):
+                if idx % 2 == 0:
+                    await external_queue.put({"stream": stream_id, "ev": idx // 2})
+                await streaming_callback(StreamingChunk(content=f"s{stream_id}:c{idx}", index=idx))
+                await asyncio.sleep(0)
+            return {"result": "ok"}
+
+        pipe = AsyncPipeline()
+        pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+        chunks: list[str] = []
+        events: list[dict[str, Any]] = []
+        async for item in async_streaming_generator(pipe, external_event_queue=external_queue):
+            if isinstance(item, StreamingChunk):
+                chunks.append(item.content)
+            else:
+                events.append(item)
+        return chunks, events
+
+    results = await asyncio.gather(*(run_one(i) for i in range(20)))
+    for stream_id, (chunks, events) in enumerate(results):
+        assert chunks == [f"s{stream_id}:c{idx}" for idx in range(10)]
+        assert events == [{"stream": stream_id, "ev": idx} for idx in range(5)]
+
+
+@pytest.mark.parametrize("shield_pipeline_task", [False, True], ids=["cancel", "shield"])
+async def test_async_streaming_external_queue_consumer_cancellation(blocking_mock_agent, shield_pipeline_task):
+    mock_agent, release, cancelled, completed = blocking_mock_agent
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+    gen = async_streaming_generator(
+        mock_agent,
+        pipeline_run_args={"messages": []},
+        external_event_queue=external_queue,
+        shield_pipeline_task=shield_pipeline_task,
+    )
+    first_chunk_received = asyncio.Event()
+
+    async def consume():
+        assert (await anext(gen)).content == "First chunk"
+        first_chunk_received.set()
+        await anext(gen)
+
+    consumer_task = asyncio.create_task(consume())
+    await asyncio.wait_for(first_chunk_received.wait(), timeout=1.0)
+    consumer_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await consumer_task
+
+    await external_queue.put("after_cancel")
+    await asyncio.sleep(0)
+    assert external_queue.qsize() == 1
+
+    if shield_pipeline_task:
+        assert not cancelled.is_set()
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=1.0)
+    else:
+        assert cancelled.is_set()
+        assert not completed.is_set()
+
+
+async def test_async_streaming_external_queue_preserves_backpressure():
+    bounded_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
+    release = asyncio.Event()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        await streaming_callback(StreamingChunk(content="first", index=0))
+        await release.wait()
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    gen = async_streaming_generator(pipe, external_event_queue=bounded_queue)
+    first = await anext(gen)
+    assert isinstance(first, StreamingChunk)
+    assert first.content == "first"
+
+    # Consumer is paused at yield; bounded_queue should not be eagerly drained beyond one slot.
+    await bounded_queue.put({"step": 1})
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    # The paused stream takes nothing more, so two more items without consuming must hit QueueFull.
+    with pytest.raises(asyncio.QueueFull):
+        bounded_queue.put_nowait({"step": 2})
+        bounded_queue.put_nowait({"step": 3})
+
+    release.set()
+    rest = [item async for item in gen]
+    assert {"step": 1} in rest
+
+
+@pytest.mark.skipif(not hasattr(asyncio, "QueueShutDown"), reason="asyncio.QueueShutDown requires Python 3.13+")
+async def test_async_streaming_external_queue_shutdown_handled_cleanly():
+    external_queue: asyncio.Queue[Any] = asyncio.Queue()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(streaming_callback: Any) -> dict[str, str]:
+        entered.set()
+        await release.wait()
+        await streaming_callback(StreamingChunk(content="done", index=0))
+        return {"result": "ok"}
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _AsyncCallbackTestComponent(handler))
+
+    gen = async_streaming_generator(pipe, external_event_queue=external_queue)
+    next_task = asyncio.create_task(anext(gen))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    external_queue.shutdown()  # type: ignore[attr-defined]
+    await asyncio.sleep(0)
+    release.set()
+
+    first = await asyncio.wait_for(next_task, timeout=1.0)
+    assert isinstance(first, StreamingChunk)
+    assert first.content == "done"
+    assert [item async for item in gen] == []
+
+
+@component
+class _SyncFailingAfterChunksGenerator:
+    @component.output_types(replies=list[str])
+    def run(self, streaming_callback: Any | None = None) -> dict[str, Any]:
+        if streaming_callback:
+            streaming_callback(StreamingChunk(content="sync-0", index=0))
+            streaming_callback(StreamingChunk(content="sync-1", index=1))
+        msg = "sync boom"
+        raise RuntimeError(msg)
+
+
+async def test_async_streaming_hybrid_mode_drains_chunks_before_exception():
+    from haystack.core.errors import PipelineRuntimeError
+
+    pipe = AsyncPipeline()
+    pipe.add_component("llm", _SyncFailingAfterChunksGenerator())
+
+    received: list[str] = []
+    with pytest.raises(PipelineRuntimeError, match="sync boom"):
+        async for item in async_streaming_generator(pipe, allow_sync_streaming_callbacks=True):
+            if isinstance(item, StreamingChunk):
+                received.append(item.content)  # noqa: PERF401
+
+    assert received == ["sync-0", "sync-1"]

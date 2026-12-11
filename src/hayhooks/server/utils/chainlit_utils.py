@@ -6,8 +6,12 @@ for Hayhooks, allowing users to interact with deployed pipelines through
 a chat interface.
 """
 
+import atexit
+import importlib.util
 import os
 import shutil
+import sys
+import tempfile
 from pathlib import Path
 
 from fastapi.staticfiles import StaticFiles
@@ -18,6 +22,8 @@ from hayhooks.settings import settings
 # Path to the default Chainlit app directory and file
 DEFAULT_CHAINLIT_APP_DIR = Path(__file__).parent.parent / "chainlit_app"
 DEFAULT_CHAINLIT_APP = DEFAULT_CHAINLIT_APP_DIR / "app.py"
+# The writable copy of the default app this process staged and Chainlit now reads.
+_staged_root: str | None = None
 
 
 def is_chainlit_available() -> bool:
@@ -27,11 +33,11 @@ def is_chainlit_available() -> bool:
     Returns:
         bool: True if Chainlit is installed, False otherwise.
     """
+    if "chainlit" in sys.modules:
+        return sys.modules["chainlit"] is not None
     try:
-        import chainlit  # noqa: F401  # ty: ignore[unresolved-import]
-
-        return True
-    except ImportError:
+        return importlib.util.find_spec("chainlit") is not None
+    except (ImportError, ValueError):
         return False
 
 
@@ -47,6 +53,9 @@ def _seed_public_assets(app_root: str) -> None:
     if not builtin_public.is_dir():
         return
 
+    if Path(app_root).resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve():
+        return
+
     target_public = Path(app_root) / "public"
     target_public.mkdir(parents=True, exist_ok=True)
 
@@ -56,7 +65,7 @@ def _seed_public_assets(app_root: str) -> None:
         dest = target_public / src_file.name
         if dest.exists():
             continue
-        shutil.copy2(src_file, dest)
+        shutil.copyfile(src_file, dest)
         log.debug("Seeded default asset: {}", src_file.name)
 
 
@@ -78,7 +87,7 @@ def _merge_custom_elements(app_root: str) -> None:
         log.warning("HAYHOOKS_CHAINLIT_CUSTOM_ELEMENTS_DIR '{}' is not a directory, skipping", custom_dir)
         return
 
-    jsx_files = list(custom_dir.glob("*.jsx"))
+    jsx_files = [f for f in custom_dir.glob("*.jsx") if f.is_file()]
     if not jsx_files:
         log.warning("No .jsx files found in '{}'", custom_dir)
         return
@@ -90,8 +99,48 @@ def _merge_custom_elements(app_root: str) -> None:
         dest = elements_dir / jsx_file.name
         if dest.exists():
             log.warning("Custom element '{}' overrides built-in element", jsx_file.name)
-        shutil.copy2(jsx_file, dest)
+        shutil.copyfile(jsx_file, dest)
         log.info("Loaded custom Chainlit element: {}", jsx_file.stem)
+
+
+def _copy_tree_writable(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        target = dst / item.name
+        if item.is_dir():
+            _copy_tree_writable(item, target)
+        elif item.is_file():
+            shutil.copyfile(item, target)
+
+
+def _stage_default_chainlit_root() -> str:
+    staged_root = Path(tempfile.mkdtemp(prefix="hayhooks-chainlit-"))
+    atexit.register(shutil.rmtree, staged_root, ignore_errors=True)
+    for subdir in (".chainlit", "public"):
+        source = DEFAULT_CHAINLIT_APP_DIR / subdir
+        if source.is_dir():
+            _copy_tree_writable(source, staged_root / subdir)
+    return str(staged_root)
+
+
+def _default_app_root() -> tuple[str, str | None]:
+    """Return the staged root for the default app, and the same root again if this call created it."""
+    # Chainlit reads CHAINLIT_APP_ROOT once, when chainlit.config is first imported.
+    config_mod = sys.modules.get("chainlit.config")
+    active_root = getattr(config_mod, "APP_ROOT", None)
+    if _staged_root is not None and (config_mod is None or active_root == _staged_root):
+        return _staged_root, None
+    if config_mod is not None:
+        log.warning("Chainlit was imported before Hayhooks mounted it, so it reads its config from '{}'", active_root)
+    staged_root = _stage_default_chainlit_root()
+    return staged_root, staged_root
+
+
+def _restore_chainlit_root_env(previous_root: str | None) -> None:
+    if previous_root is None:
+        os.environ.pop("CHAINLIT_APP_ROOT", None)
+    else:
+        os.environ["CHAINLIT_APP_ROOT"] = previous_root
 
 
 def mount_chainlit_app(
@@ -119,46 +168,53 @@ def mount_chainlit_app(
         >>> app = FastAPI()
         >>> mount_chainlit_app(app, path="/chat")
     """
-    try:
-        from chainlit.utils import mount_chainlit  # ty: ignore[unresolved-import]
-    except ImportError as e:
+    if not is_chainlit_available():
         msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
-        raise ImportError(msg) from e
+        raise ImportError(msg)
 
-    if target is None:
-        target = str(DEFAULT_CHAINLIT_APP)
-        app_root = str(DEFAULT_CHAINLIT_APP_DIR)
-    else:
-        target = str(target)
-        app_root = str(Path(target).parent)
-
-    # Verify the target file exists
-    target_path = Path(target)
+    target_path = DEFAULT_CHAINLIT_APP if target is None else Path(target)
     if not target_path.exists():
-        msg = f"Chainlit app file not found: {target}"
+        msg = f"Chainlit app file not found: {target_path}"
         raise FileNotFoundError(msg)
 
-    # Ensure CHAINLIT_APP_ROOT points to the correct directory for theme/config
-    current_root = os.environ.get("CHAINLIT_APP_ROOT", "")
-    if current_root != app_root:
-        os.environ["CHAINLIT_APP_ROOT"] = app_root
-        log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
+    global _staged_root  # noqa: PLW0603
+    is_default_app = target_path.parent.resolve() == DEFAULT_CHAINLIT_APP_DIR.resolve()
+    previous_root = os.environ.get("CHAINLIT_APP_ROOT")
+    created_staged_root: str | None = None
+    try:
+        if is_default_app:
+            app_root, created_staged_root = _default_app_root()
+        else:
+            app_root = str(target_path.parent)
+            _seed_public_assets(app_root)
 
-    # Seed the public directory with built-in assets (logos, favicons, theme)
-    # so that custom apps inherit them without having to copy everything manually.
-    _seed_public_assets(app_root)
+        _merge_custom_elements(app_root)
 
-    # Merge user-provided custom elements into public/elements/
-    _merge_custom_elements(app_root)
+        if os.environ.get("CHAINLIT_APP_ROOT", "") != app_root:
+            os.environ["CHAINLIT_APP_ROOT"] = app_root
+            log.debug("Set CHAINLIT_APP_ROOT to '{}'", app_root)
 
-    log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target)
+        try:
+            from chainlit.utils import mount_chainlit  # ty: ignore[import-not-found]
+        except ImportError as e:
+            msg = "Run 'pip install \"hayhooks[chainlit]\"' to install Chainlit UI support."
+            raise ImportError(msg) from e
 
-    # Mount the public directory as static files for theme, logos, etc.
-    public_dir = Path(app_root) / "public"
-    if public_dir.exists() and public_dir.is_dir():
-        app.mount("/public", StaticFiles(directory=str(public_dir)), name="chainlit_public")
-        log.debug("Mounted Chainlit public directory at '/public'")
+        target_str = str(target_path)
+        log.info("Mounting Chainlit UI at path '{}' using app: {}", path, target_str)
 
-    mount_chainlit(app=app, target=target, path=path)
+        public_dir = Path(app_root) / "public"
+        if public_dir.exists() and public_dir.is_dir():
+            app.mount("/public", StaticFiles(directory=str(public_dir)), name="chainlit_public")
+            log.debug("Mounted Chainlit public directory at '/public'")
+
+        mount_chainlit(app=app, target=target_str, path=path)
+        if created_staged_root is not None:
+            _staged_root = created_staged_root
+    except BaseException:
+        _restore_chainlit_root_env(previous_root)
+        if created_staged_root is not None:
+            shutil.rmtree(created_staged_root, ignore_errors=True)
+        raise
 
     log.success("Chainlit UI available at {}{}", settings.chainlit_base_url, path)

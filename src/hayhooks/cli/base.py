@@ -6,6 +6,7 @@ import typer
 from fastapi import FastAPI
 
 from hayhooks.cli.a2a import a2a
+from hayhooks.cli.chat import chat
 from hayhooks.cli.dashboard import dashboard
 from hayhooks.cli.mcp import mcp
 from hayhooks.cli.pipeline import pipeline
@@ -19,6 +20,7 @@ hayhooks_cli.add_typer(pipeline, name="pipeline")
 hayhooks_cli.add_typer(mcp, name="mcp")
 hayhooks_cli.add_typer(a2a, name="a2a")
 hayhooks_cli.command()(dashboard)
+hayhooks_cli.command()(chat)
 
 
 def _set_env(key: str, value: str | None) -> None:
@@ -38,7 +40,7 @@ def get_app() -> FastAPI:
 
 
 @hayhooks_cli.command()
-def run(  # noqa: C901, PLR0913
+def run(  # noqa: C901, PLR0912, PLR0913, PLR0915
     host: Annotated[str | None, typer.Option("--host", "-h", help="Host to run the server on")] = None,
     port: Annotated[int | None, typer.Option("--port", "-p", help="Port to run the server on")] = None,
     pipelines_dir: Annotated[
@@ -54,6 +56,12 @@ def run(  # noqa: C901, PLR0913
     ] = False,
     with_chainlit: Annotated[
         bool, typer.Option("--with-chainlit", help="Enable embedded Chainlit UI (requires hayhooks[chainlit])")
+    ] = False,
+    with_mcp: Annotated[
+        bool, typer.Option("--with-mcp", help="Serve MCP at /mcp on this server (requires hayhooks[mcp])")
+    ] = False,
+    with_a2a: Annotated[
+        bool, typer.Option("--with-a2a", help="Serve A2A at /a2a on this server (requires hayhooks[a2a])")
     ] = False,
     with_monitoring: Annotated[
         bool | None,
@@ -148,6 +156,21 @@ def run(  # noqa: C901, PLR0913
             _set_env("HAYHOOKS_CHAINLIT_CUSTOM_ELEMENTS_DIR", chainlit_custom_elements_dir)
             settings.chainlit_custom_elements_dir = chainlit_custom_elements_dir
 
+    if with_mcp:
+        _set_env("HAYHOOKS_MCP_ENABLED", "true")
+        settings.mcp_enabled = True
+
+    if with_a2a:
+        _set_env("HAYHOOKS_A2A_ENABLED", "true")
+        settings.a2a_enabled = True
+
+    if (settings.mcp_enabled or settings.a2a_enabled) and workers > 1:
+        log.warning(
+            "MCP SSE sessions and A2A tasks live in one worker process. With --workers {}, a follow-up request "
+            "can reach another worker and fail. Use --workers 1, or sticky sessions and MCP streamable HTTP.",
+            workers,
+        )
+
     if with_tracing is not None:
         _set_env("HAYHOOKS_TRACING_ENABLED", str(with_tracing).lower())
         settings.tracing_enabled = with_tracing
@@ -209,8 +232,8 @@ def status(ctx: typer.Context) -> None:
             table.add_column("Name", style="pipeline.name")
             table.add_column("Status", style="pipeline.status")
 
-            for idx, pipeline in enumerate(pipes, 1):
-                table.add_row(str(idx), pipeline, "Active")
+            for idx, pipeline_name in enumerate(pipes, 1):
+                table.add_row(str(idx), pipeline_name, "Active")
 
             console.print(table)
         else:

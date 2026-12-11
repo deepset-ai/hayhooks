@@ -24,21 +24,35 @@ The Hayhooks MCP Server:
 pip install "hayhooks[mcp]"
 ```
 
-### Start MCP Server
+### Serve from the main server (Recommended) {#serve-from-the-main-server}
+
+`hayhooks run` can serve MCP on the same port as the REST and OpenAI-compatible routes:
+
+```bash
+hayhooks run --with-mcp
+```
+
+With the default port, the endpoints are:
+
+- Streamable HTTP at `http://localhost:1416/mcp`
+- SSE at `http://localhost:1416/mcp/sse`
+- Health at `http://localhost:1416/mcp/status`
+
+Set `HAYHOOKS_MCP_ENABLED=true` instead of the flag, and `HAYHOOKS_MCP_PATH` to change `/mcp` (see [Environment Variables](../reference/environment-variables.md#mcp)). Pipelines that the `deploy_pipeline` and `undeploy_pipeline` tools add or remove also get or lose their HTTP routes on the main server. In [durable mode](durable-execution.md#durable-mode), durable wrappers are listed as tools too, and a tool call runs their `run_api` method in the request.
+
+### Standalone MCP Server (Deprecated) {#start-mcp-server}
+
+`hayhooks mcp run` is deprecated in favor of `hayhooks run --with-mcp`, but remains available for backwards compatibility:
 
 ```bash
 hayhooks mcp run
 ```
 
-This starts the MCP server on `HAYHOOKS_MCP_HOST:HAYHOOKS_MCP_PORT` (default: `localhost:1417`).
-
-### Configuration
-
-Environment variables for MCP server:
+This starts a standalone MCP server on `HAYHOOKS_MCP_HOST:HAYHOOKS_MCP_PORT` (default: `localhost:1417`).
 
 ```bash
-HAYHOOKS_MCP_HOST=localhost    # MCP server host
-HAYHOOKS_MCP_PORT=1417         # MCP server port
+HAYHOOKS_MCP_HOST=localhost    # Standalone MCP server host
+HAYHOOKS_MCP_PORT=1417         # Standalone MCP server port
 ```
 
 ## Transports
@@ -325,6 +339,10 @@ def run_api(
 ## Security Considerations
 
 ### Authentication
+
+Set `HAYHOOKS_RUNTIME_DEPLOY_ENABLED=false` to remove and reject the `deploy_pipeline` and
+`undeploy_pipeline` tools. Pipelines still load at startup and can be called as tools. Runtime
+deployment is enabled by default; it accepts executable code and must be restricted to trusted operators.
 
 Currently, Hayhooks MCP server doesn't include built-in authentication. Consider:
 

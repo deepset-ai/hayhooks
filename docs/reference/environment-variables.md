@@ -81,6 +81,23 @@ export HAYHOOKS_STREAMING_COMPONENTS="llm_1,llm_2"
 export HAYHOOKS_STREAMING_COMPONENTS="llm_1, llm_2, llm_3"
 ```
 
+## Runtime Deployment
+
+### HAYHOOKS_RUNTIME_DEPLOY_ENABLED
+
+- Default: `true` (preserves existing behavior)
+- Description: Exposes runtime deploy and undeploy operations through HTTP and MCP. Set to `false`
+  to omit `/deploy_files`, `/deploy-yaml`, and `/undeploy/{pipeline_name}` (requests return `404`),
+  and remove and reject the MCP `deploy_pipeline` and `undeploy_pipeline` tools. CLI deployment
+  commands use the HTTP API and are also disabled. Pipelines still load from `HAYHOOKS_PIPELINES_DIR`
+  at startup and remain executable. This setting is read when each server is created; restart to
+  apply changes. Durable mode always disables runtime deployment, regardless of this setting.
+
+!!! warning
+    Runtime deployment accepts executable code that runs with the Hayhooks process's privileges.
+    When enabled, restrict deployment access to trusted operators through authentication or network controls.
+    Disabling runtime deployment does not authenticate pipeline execution endpoints.
+
 ## Deploy Performance
 
 These settings apply to live deployment. Durable mode ignores them: it loads the pipelines
@@ -216,6 +233,16 @@ more frequently.
 - Default: `1417`
 - Description: Port for the MCP server
 
+### HAYHOOKS_MCP_ENABLED
+
+- Default: `false`
+- Description: Serve MCP from the main `hayhooks run` server, on its port. Same as `hayhooks run --with-mcp`. See [Serve from the main server](../features/mcp-support.md#serve-from-the-main-server)
+
+### HAYHOOKS_MCP_PATH
+
+- Default: `/mcp`
+- Description: URL path where MCP is mounted on the main server
+
 ## A2A
 
 ### HAYHOOKS_A2A_HOST
@@ -228,10 +255,20 @@ more frequently.
 - Default: `1418`
 - Description: Port for the A2A server
 
+### HAYHOOKS_A2A_ENABLED
+
+- Default: `false`
+- Description: Serve A2A from the main `hayhooks run` server, on its port. Same as `hayhooks run --with-a2a`. See [Serve from the main server](../features/a2a-support.md#serve-from-the-main-server)
+
+### HAYHOOKS_A2A_PATH
+
+- Default: `/a2a`
+- Description: URL path where A2A is mounted on the main server
+
 ### HAYHOOKS_A2A_EXTERNAL_URL
 
 - Default: `""` (empty)
-- Description: Base URL advertised in A2A agent cards (e.g. when Hayhooks runs behind a reverse proxy). When empty, defaults to `http://{HAYHOOKS_A2A_HOST}:{HAYHOOKS_A2A_PORT}`
+- Description: Public origin advertised in A2A agent cards, e.g. `https://agents.example.com` when Hayhooks runs behind a reverse proxy. The standalone `hayhooks a2a run` server uses it as is and, when empty, advertises `http://{HAYHOOKS_A2A_HOST}:{HAYHOOKS_A2A_PORT}`. The main server appends its root path and `HAYHOOKS_A2A_PATH`, and when empty, builds the URL from each request
 
 ### HAYHOOKS_A2A_V0_3_COMPAT
 

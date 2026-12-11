@@ -148,11 +148,30 @@ def test_a2a_run_debug_enables_tracebacks(monkeypatch):
     monkeypatch.setattr(a2a_utils.a2a_import, "check", lambda: None)
 
     settings.show_tracebacks = False
-    result = runner.invoke(hayhooks_cli, ["a2a", "run", "--debug", "--pipelines-dir", "dummy_pipelines"])
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-a2a"):
+        result = runner.invoke(hayhooks_cli, ["a2a", "run", "--debug", "--pipelines-dir", "dummy_pipelines"])
 
     assert result.exit_code == 0, result.output
     assert settings.show_tracebacks is True
     assert calls, "uvicorn.run was not called"
+
+
+def test_mcp_run_emits_deprecation_warning(monkeypatch):
+    import uvicorn
+
+    from hayhooks.cli import mcp as mcp_cli
+    from hayhooks.server.utils import deploy_utils, mcp_utils
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(deploy_utils, "deploy_pipelines", lambda: None)
+    monkeypatch.setattr(mcp_utils, "create_mcp_server", lambda: object())
+    monkeypatch.setattr(mcp_utils, "create_starlette_app", lambda *args, **kwargs: object())
+    monkeypatch.setattr(mcp_cli.mcp_import, "check", lambda: None)
+
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-mcp"):
+        result = runner.invoke(hayhooks_cli, ["mcp", "run", "--pipelines-dir", "dummy_pipelines"])
+
+    assert result.exit_code == 0, result.output
 
 
 def test_status_command(monkeypatch):
@@ -326,3 +345,102 @@ def test_monitoring_opt_out_propagates_to_reloaded_workers(monkeypatch, setting,
     assert result.exit_code == 0, result.output
     assert getattr(settings, setting) is False
     assert os.environ[variable] == "false"
+
+
+@pytest.mark.parametrize("setting,flag,variable", [
+    ("mcp_enabled", "--with-mcp", "HAYHOOKS_MCP_ENABLED"),
+    ("a2a_enabled", "--with-a2a", "HAYHOOKS_A2A_ENABLED"),
+])
+def test_protocol_flags_propagate_to_reloaded_workers(monkeypatch, setting, flag, variable):
+    import os
+    import uvicorn
+
+    monkeypatch.setattr(settings, setting, False)
+    monkeypatch.setenv(variable, "false")
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    result = runner.invoke(hayhooks_cli, ["run", "--reload", flag])
+    assert result.exit_code == 0, result.output
+    assert getattr(settings, setting) is True
+    assert os.environ[variable] == "true"
+
+
+@pytest.mark.parametrize("setting", ["mcp_enabled", "a2a_enabled"])
+def test_multiple_workers_warn_when_a_protocol_is_enabled_by_setting(monkeypatch, caplog, setting):
+    import uvicorn
+
+    monkeypatch.setattr(settings, setting, True)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    result = runner.invoke(hayhooks_cli, ["run", "--workers", "2"])
+    assert result.exit_code == 0, result.output
+    assert "MCP SSE sessions and A2A tasks live in one worker process" in caplog.text
+
+
+def test_mcp_run_debug_and_short_pipelines_dir_flag(monkeypatch):
+    import uvicorn
+
+    from hayhooks.cli import mcp as mcp_cli
+    from hayhooks.server.utils import deploy_utils, mcp_utils
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(deploy_utils, "deploy_pipelines", lambda: None)
+    monkeypatch.setattr(mcp_utils, "create_mcp_server", lambda: object())
+    monkeypatch.setattr(mcp_utils, "create_starlette_app", lambda *args, **kwargs: object())
+    monkeypatch.setattr(mcp_cli.mcp_import, "check", lambda: None)
+
+    settings.show_tracebacks = False
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-mcp"):
+        result = runner.invoke(hayhooks_cli, ["mcp", "run", "-d", "custom_dir", "--debug"])
+
+    assert result.exit_code == 0, result.output
+    assert settings.pipelines_dir == "custom_dir"
+    assert settings.show_tracebacks is True
+
+
+def test_deploy_files_defaults_name_to_directory_name(monkeypatch, tmp_path):
+    from hayhooks.cli import pipeline as pipeline_cli
+
+    pipeline_dir = tmp_path / "my_wrapper_dir"
+    pipeline_dir.mkdir()
+    (pipeline_dir / "pipeline_wrapper.py").write_text("class PipelineWrapper: pass\n")
+
+    captured: dict[str, object] = {}
+
+    def fake_deploy_with_progress(*, ctx, name, endpoint, payload):
+        captured["name"] = name
+        captured["endpoint"] = endpoint
+        captured["payload"] = payload
+
+    monkeypatch.setattr(pipeline_cli, "_deploy_with_progress", fake_deploy_with_progress)
+
+    result = runner.invoke(hayhooks_cli, ["pipeline", "deploy-files", str(pipeline_dir)])
+    assert result.exit_code == 0, result.output
+    assert captured["name"] == "my_wrapper_dir"
+    assert captured["endpoint"] == "deploy_files"
+    assert captured["payload"]["name"] == "my_wrapper_dir"
+
+    captured.clear()
+    monkeypatch.chdir(pipeline_dir)
+    dot_result = runner.invoke(hayhooks_cli, ["pipeline", "deploy-files", "."])
+    assert dot_result.exit_code == 0, dot_result.output
+    assert captured["name"] == "my_wrapper_dir"
+    assert captured["payload"]["name"] == "my_wrapper_dir"
+
+
+def test_mcp_run_without_debug_preserves_show_tracebacks_setting(monkeypatch):
+    import uvicorn
+
+    from hayhooks.cli import mcp as mcp_cli
+    from hayhooks.server.utils import deploy_utils, mcp_utils
+
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(deploy_utils, "deploy_pipelines", lambda: None)
+    monkeypatch.setattr(mcp_utils, "create_mcp_server", lambda: object())
+    monkeypatch.setattr(mcp_utils, "create_starlette_app", lambda *args, **kwargs: object())
+    monkeypatch.setattr(mcp_cli.mcp_import, "check", lambda: None)
+
+    settings.show_tracebacks = True
+    with pytest.warns(DeprecationWarning, match="hayhooks run --with-mcp"):
+        result = runner.invoke(hayhooks_cli, ["mcp", "run", "-d", "custom_dir"])
+
+    assert result.exit_code == 0, result.output
+    assert settings.show_tracebacks is True

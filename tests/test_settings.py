@@ -50,6 +50,17 @@ def test_env_var_prefix(monkeypatch):
     assert settings.port == 5678
 
 
+def test_runtime_deploy_enabled_default(monkeypatch):
+    monkeypatch.delenv("HAYHOOKS_RUNTIME_DEPLOY_ENABLED", raising=False)
+    assert AppSettings().runtime_deploy_enabled is True
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_runtime_deploy_enabled_env(monkeypatch, enabled):
+    monkeypatch.setenv("HAYHOOKS_RUNTIME_DEPLOY_ENABLED", str(enabled).lower())
+    assert AppSettings().runtime_deploy_enabled is enabled
+
+
 def test_cors():
     default_settings = AppSettings()
     assert default_settings.cors_allow_origins == ["*"]
@@ -151,6 +162,7 @@ def test_additional_python_path_in_sys_path_via_env(monkeypatch, test_settings):
         # Set a test path via environment variable
         test_path = "/test/python/path"
         monkeypatch.setenv("HAYHOOKS_ADDITIONAL_PYTHON_PATH", test_path)
+        monkeypatch.setattr(test_settings, "additional_python_path", AppSettings().additional_python_path)
 
         # Reimport create_app after monkeypatch.setenv
         from hayhooks.server.app import create_app
@@ -209,3 +221,11 @@ def test_tracing_slow_component_ms_env_var(monkeypatch):
     monkeypatch.setenv("HAYHOOKS_TRACING_SLOW_COMPONENT_MS", "2500")
     settings = AppSettings()
     assert settings.tracing_slow_component_ms == 2500
+
+
+@pytest.mark.parametrize("field", ["mcp_path", "a2a_path"])
+def test_protocol_mount_path_validation(field):
+    assert getattr(AppSettings(**{field: "/custom/"}), field) == "/custom"
+    for bad in ("", "/", "mcp"):
+        with pytest.raises(ValueError, match="non-root path starting with '/'"):
+            AppSettings(**{field: bad})
