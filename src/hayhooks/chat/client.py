@@ -45,15 +45,6 @@ def _safe_detail(value: str) -> str:
         value = value.strip().splitlines()[-1]
     value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
     value = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value)
-    value = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", value)
-    value = re.sub(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]+", "[redacted]", value)
-    value = re.sub(
-        r"(?i)\b(api[_-]?key|token|password|secret|authorization)[\"']?\s*[:=]\s*[^\s,;]+",
-        r"\1=[redacted]",
-        value,
-    )
-    value = re.sub(r"https?://[^\s/@]+:[^\s/@]+@", "[redacted]@", value)
-    value = re.sub(r"(?<!\w)(?:[A-Za-z]:\\|/)[^\s,;]+", "[path]", value)
     return " ".join(value.split())[:240]
 
 

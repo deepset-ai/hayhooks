@@ -239,6 +239,48 @@ async def test_ensure_send_tool_list_changed_notification_after_deploy_or_undepl
 
 
 @pytest.mark.asyncio
+async def test_deploy_pipeline_accepts_omitted_optional_fields(mcp_server_instance, tmp_path, monkeypatch):
+    from hayhooks.settings import settings
+
+    monkeypatch.setattr(settings, "pipelines_dir", str(tmp_path))
+    async with client_session(mcp_server_instance) as client:
+        result = await client.call_tool(
+            CoreTools.DEPLOY_PIPELINE,
+            {
+                "name": "chat_with_website",
+                "files": {
+                    "pipeline_wrapper.py": await Path(
+                        "tests/test_files/files/chat_with_website_mcp/pipeline_wrapper.py"
+                    ).read_text(),
+                    "chat_with_website.yml": await Path(
+                        "tests/test_files/files/chat_with_website_mcp/chat_with_website.yml"
+                    ).read_text(),
+                },
+            },
+        )
+
+        assert result.isError is False
+        assert result.content[0].text == "Pipeline 'chat_with_website' deployed successfully"
+        assert (tmp_path / "chat_with_website" / "pipeline_wrapper.py").exists()
+
+        duplicate = await client.call_tool(
+            CoreTools.DEPLOY_PIPELINE,
+            {
+                "name": "chat_with_website",
+                "files": {
+                    "pipeline_wrapper.py": await Path(
+                        "tests/test_files/files/chat_with_website_mcp/pipeline_wrapper.py"
+                    ).read_text(),
+                    "chat_with_website.yml": await Path(
+                        "tests/test_files/files/chat_with_website_mcp/chat_with_website.yml"
+                    ).read_text(),
+                },
+            },
+        )
+        assert duplicate.isError is True
+
+
+@pytest.mark.asyncio
 async def test_call_tool_general_exception_handler(mcp_server_instance):
     async with client_session(mcp_server_instance) as client:
         result = await client.call_tool(

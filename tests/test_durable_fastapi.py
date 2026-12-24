@@ -158,6 +158,17 @@ def durable_app_factory() -> Iterator[Callable[..., tuple[FastAPI, DurableDeploy
     yield create
 
 
+def _iter_sse_lines(response):
+    buffer = ""
+    for chunk in response.iter_text():
+        buffer += chunk
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield line.rstrip("\r")
+    if buffer:
+        yield buffer.rstrip("\r")
+
+
 def read_sse(
     client: TestClient,
     path: str,
@@ -170,7 +181,7 @@ def read_sse(
     current: dict[str, str] = {}
     with client.stream("GET", path, headers=headers) as response:
         response_headers = dict(response.headers)
-        for line in response.iter_lines():
+        for line in _iter_sse_lines(response):
             if line.startswith(":"):
                 comments.append(line)
             elif not line:

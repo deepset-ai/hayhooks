@@ -66,25 +66,21 @@ if __name__ == "__main__":
     run_app(app)
 ```
 
-Hayhooks constructs the wrapper and calls its `setup()` once per application, in its
-original Python package. A wrapper implementing `run_api` or `run_api_async` gets a
+Hayhooks creates one instance per name and calls its `setup()` in the original Python
+package. A wrapper implementing `run_api` or `run_api_async` gets a
 typed `POST /support/run` endpoint. Chat wrappers are available through the existing
 OpenAI-compatible endpoints under the same model name. An application can register the
 same class under another name to get a separate instance.
 
-Directory pipelines can run alongside these declarations. Give each a distinct name.
-The live deploy and undeploy endpoints return HTTP 409 for a name declared in Python;
-edit the mapping and restart the application to change it. Other names follow the normal
-runtime deployment setting. In durable mode the directory and the declarations form
-one fixed set at startup, and durable wrappers use the same execution and recovery routes
-as directory wrappers.
+Passing a mapping gives the app its own registry. Use distinct names for directory
+pipelines and Python declarations. In live mode, file wrappers use their deployment
+names as Python module names, so avoid names that shadow your application packages.
+The deploy and undeploy endpoints return HTTP 409 for names declared in Python.
+To change a declaration, edit the mapping and restart the app.
 
-Passing a mapping (including an empty mapping) gives the live app its own registry.
-File wrappers deployed alongside it use private Python packages. Use relative imports
-for siblings inside those wrappers. Applications configured with the same
-`HAYHOOKS_PIPELINES_DIR` share saved source files. Replacing an existing saved definition
-requires `overwrite=True`; a transient deployment in another app can be removed without
-deleting the saved definition.
+In durable mode, a nonempty mapping can stand alone without a pipelines directory.
+If the directory exists, Hayhooks loads both sources into one fixed registry at
+startup. An unreadable directory or an invalid definition still fails startup.
 
 ### Example: API Key Authentication
 

@@ -26,15 +26,13 @@ Terminal chat currently targets development servers reachable through these sett
 The chat command does not configure authentication headers or proxy path prefixes.
 For a protected deployment, use a client configured for that server's authentication requirements.
 
-The header identifies the deployment and server. File tools operate on the server's filesystem.
-Connecting does not grant the deployment access to your terminal's local directory.
+The header identifies the deployment and server. Models and tools run on the server.
 
 ## Send, inspect, and stop
 
 Press **Enter** or **Send** to send. **Ctrl+J** inserts a new line.
 **Shift+Enter** also inserts a new line when your terminal distinguishes it from Enter.
 You can draft another message while a response arrives.
-Sent and restored prompts retain their indentation and trailing whitespace.
 
 Collapsed tool rows show **Running**, **Success**, **Error**, or **Interrupted** on one line.
 Click a row or focus its title with Tab and press Enter to inspect arguments and results.
@@ -42,8 +40,7 @@ Errors expand automatically. Tool results remain literal text, and long results 
 When the provider sends a reasoning summary, expand its **Reasoning summary** row to read it.
 
 Selecting transcript text, tool details, or composer text copies it automatically.
-Copied tool results retain their original line endings.
-**Ctrl+C** copies an existing selection. Empty selections and streamed updates leave the clipboard unchanged.
+**Ctrl+C** copies an existing selection.
 Scroll up to read without being pulled back by new output. **Ctrl+End** returns to the latest output.
 **Ctrl+T** switches between dark and light themes.
 
@@ -72,40 +69,6 @@ Tool cards, reasoning summaries, and side messages stay in the transcript and ar
 Failed and stopped turns stay visible but are omitted from subsequent requests.
 Include the relevant context in your next message and ask the Agent to verify the current state before acting again.
 There is no saved chat or playback command.
-
-## Try workspace tools
-
-The [terminal chat Agent example](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/terminal_chat_agent)
-provides `list_files`, `read_file`, and `write_file` as ordinary Haystack tools.
-One Agent selects the tools and writes the answer.
-
-In the server terminal, choose a dedicated demo directory:
-
-```bash
-mkdir -p ./chat-workspace
-printf 'A note for the Agent.\n' > ./chat-workspace/note.txt
-export EXAMPLE_CHAT_WORKSPACE="$(pwd)/chat-workspace"
-export OPENAI_API_KEY='your-openai-key'
-hayhooks run
-```
-
-In another terminal, deploy the wrapper and connect:
-
-```bash
-hayhooks pipeline deploy-files examples/pipeline_wrappers/terminal_chat_agent --name workspace-agent
-hayhooks chat workspace-agent
-```
-
-Ask the Agent to list its files, read `note.txt`, write a summary to `summary.txt`, and read the summary back.
-Inspect the tool cards and the actual file in the server directory.
-Set `EXAMPLE_AGENT_MODEL` on the server to select a model that supports function calling through the OpenAI Responses API.
-The example defaults to `gpt-6-luna` and requests reasoning summaries with that model.
-
-Tools accept relative paths beneath `EXAMPLE_CHAT_WORKSPACE` and reject symlinks.
-Reads and write input are limited to 64 KiB of UTF-8 bytes. Listings show at most 200 immediate entries and report truncation.
-Writes replace a file's text and require an existing parent directory.
-The example uses containment checks, not an OS sandbox. Use an operator-owned demo directory.
-Concurrent writes can overwrite each other.
 
 ## Stream your configured Agent
 
@@ -142,7 +105,8 @@ If the Agent uses a `before_tool` hook, tool cards appear when the tool results 
 ## Emit tool cards from another wrapper
 
 Terminal chat reads response text from OpenAI content deltas.
-Yield `PipelineEvent` objects through the same stream to display tool activity:
+Yield `PipelineEvent` objects through the same stream to display tool activity.
+The built-in Chainlit UI shows the same events as tool steps, so prefer them over the Open WebUI `status` and `tool_result` events:
 
 ```python
 from hayhooks import PipelineEvent

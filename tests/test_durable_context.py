@@ -728,3 +728,53 @@ async def test_check_cancelled_reuses_a_recently_confirmed_control(context_facto
     with pytest.raises(DurableExecutionCancelledError):
         await context.check_cancelled()
     assert heartbeats == 1
+
+
+async def test_compact_chunks_merges_validates_and_skips_empty_flushes(context_factory, monkeypatch) -> None:
+    from hayhooks.durable.runtime import RuntimeConfig
+
+    with pytest.raises(TypeError, match="callable"):
+        RuntimeConfig(compact_chunks="not-callable")  # type: ignore[arg-type]
+
+    store, create = context_factory
+    context, _ = await create()
+    claim = context._claim
+    appended_batches: list[tuple[bytes, ...]] = []
+    real_append = store.append_chunks
+
+    async def recording_append(run_id, attempt, fence, worker_id, chunks):
+        appended_batches.append(tuple(chunks))
+        return await real_append(run_id, attempt, fence, worker_id, chunks)
+
+    monkeypatch.setattr(store, "append_chunks", recording_append)
+
+    claim._compact = lambda chunks: (b"".join(chunks),)
+    claim.buffer_chunk(b"hel")
+    claim.buffer_chunk(b"lo")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"hello",)
+
+    claim._compact = lambda _chunks: ("not-bytes",)  # type: ignore[return-value]
+    claim.buffer_chunk(b"a")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"a",)
+
+    claim._compact = lambda _chunks: (b"x" * (store.config.max_stream_chunk_bytes + 1),)
+    claim.buffer_chunk(b"b")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"b",)
+
+    def explode(_chunks):
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    claim._compact = explode
+    claim.buffer_chunk(b"c")
+    await claim.flush_chunks()
+    assert appended_batches[-1] == (b"c",)
+
+    calls_before_empty = len(appended_batches)
+    claim._compact = lambda _chunks: ()
+    claim.buffer_chunk(b"dropped")
+    await claim.flush_chunks()
+    assert len(appended_batches) == calls_before_empty

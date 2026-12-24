@@ -1,7 +1,7 @@
 """
 Load the fixed pipeline set of durable mode.
 
-Every pipeline loads once, at startup, from the configured directory. Wrapper packages live
+Pipelines load once at startup from Python declarations and the configured directory. File wrappers live
 under one private import root, so their module paths do not depend on the source location
 and cannot shadow real modules. Durable workers serialize these paths into checkpoints, so
 the root is part of the durable storage contract.
@@ -71,7 +71,9 @@ def load_pipeline_registry(
     pipelines: Mapping[str, type[BasePipelineWrapper]] | None = None,
 ) -> ImmutablePipelineRegistry:
     """
-    Load every pipeline in *pipelines_dir* into an immutable registry, or fail without publishing any.
+    Load imported wrappers and directory pipelines into one immutable registry.
+
+    A nonempty set of Python declarations can stand alone without a pipelines directory.
 
     Top-level ``.yml``/``.yaml`` files are YAML pipelines and first-level directories are wrapper
     pipelines, which must contain ``pipeline_wrapper.py``. Entries starting with a dot and
@@ -82,8 +84,8 @@ def load_pipeline_registry(
         PipelineModuleLoadError: If the directory is unreadable, a name is invalid or duplicated,
             or any pipeline fails to load or set up. Modules loaded so far are unloaded.
     """
-    candidates = _discover_candidates(Path(pipelines_dir))
     declarations = dict(pipelines or {})
+    candidates = _discover_candidates(pipelines_dir, allow_missing=bool(declarations))
     if conflicts := candidates.keys() & declarations.keys():
         msg = f"Pipeline names {sorted(conflicts)} are declared in both Python and the pipelines directory"
         raise PipelineModuleLoadError(msg)
@@ -122,10 +124,15 @@ def build_immutable_host(
         raise
 
 
-def _discover_candidates(pipelines_dir: Path) -> dict[str, Path]:
+def _discover_candidates(pipelines_dir: PathLike | str, *, allow_missing: bool) -> dict[str, Path]:
+    if allow_missing and not pipelines_dir:
+        return {}  # Path("") would scan the working directory.
     try:
-        entries = sorted(pipelines_dir.iterdir())
+        entries = sorted(Path(pipelines_dir).iterdir())
     except OSError as error:
+        if allow_missing and isinstance(error, FileNotFoundError):
+            log.info("No pipelines directory at '{}'; loading only the declared wrappers", pipelines_dir)
+            return {}
         msg = f"Pipelines directory '{pipelines_dir}' is not a readable directory"
         raise PipelineModuleLoadError(msg) from error
 

@@ -62,7 +62,7 @@ def pipeline_modules(pipeline_name: str) -> dict[str, ModuleType]:
     """Return the sys.modules entries of a pipeline package: the package itself and its submodules."""
     return {
         name: module
-        for name, module in sys.modules.copy().items()
+        for name, module in sys.modules.items()
         if name == pipeline_name or name.startswith(f"{pipeline_name}.")
     }
 
@@ -78,7 +78,7 @@ def unload_pipeline_modules(pipeline_name: str) -> None:
     """
     for module_name in pipeline_modules(pipeline_name):
         log.debug("Removing module '{}' from sys.modules", module_name)
-        sys.modules.pop(module_name, None)
+        del sys.modules[module_name]
 
 
 def create_pipeline_wrapper_instance(pipeline_module: ModuleType, *, allow_durable: bool = True) -> BasePipelineWrapper:

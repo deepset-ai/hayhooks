@@ -6,7 +6,6 @@ This page lists all maintained Hayhooks examples with detailed descriptions and 
 
 | Example | Docs | Code | Description |
 |---|---|---|---|
-| Terminal chat with workspace tools | [Terminal chat](../features/terminal-chat.md#try-workspace-tools) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/terminal_chat_agent) | One Agent with tools to list, read, and write UTF-8 files in a server workspace |
 | Chat with Website (Streaming) | [chat-with-website.md](chat-with-website.md) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/chat_with_website_streaming) | Website Q&A with streaming |
 | Chat with Website (basic) | — | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/chat_with_website) | Minimal website Q&A wrapper |
 | Chat with Website (MCP) | — | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/chat_with_website_mcp) | Exposes website Q&A as MCP Tool |
@@ -19,6 +18,7 @@ This page lists all maintained Hayhooks examples with detailed descriptions and 
 | Agent Codex (Client-Side Tools) | [openai-compatibility.md](../features/openai-compatibility.md) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/agent_codex) | Hybrid Responses API demo: server weather tool + Codex client-side tools (`exec_command`) |
 | Image Generation (File Response) | [file-response-support.md](../features/file-response-support.md) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/image_generation) | Returning binary files (images) from `run_api` |
 | Shared Code Between Wrappers | — | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/shared_code_between_wrappers) | Reusing code across wrappers |
+| Unified Support Agent (REST, Chat, MCP, A2A) | [MCP](../features/mcp-support.md#serve-from-the-main-server) · [A2A](../features/a2a-support.md#serve-from-the-main-server) | [GitHub](https://github.com/deepset-ai/hayhooks/tree/main/examples/pipeline_wrappers/support_agent) | One backend Agent with order/policy tools served across REST, terminal chat, MCP, and A2A on one port |
 
 ## End-to-end examples & patterns
 

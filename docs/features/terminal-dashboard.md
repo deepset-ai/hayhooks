@@ -117,7 +117,7 @@ These commands work without Textual. Stdout contains JSON; errors go to stderr a
 - The dashboard performs GET requests only. It does not submit, resume, cancel, deploy, undeploy, or clear server traces.
 - Ordinary executions and traces come from a bounded buffer in the responding process. Restarting or evicting that buffer removes the sample. Multiple workers and replicas have separate samples; use OTLP for persistent or fleet-wide trace history.
 - Durable history comes from owner-scoped execution indexes in Memory or Redis. Retention and coverage follow the store and writing replicas; see [execution monitoring](../deployment/durable-operations.md#execution-monitoring).
-- Standalone `hayhooks mcp run` and `hayhooks a2a run` servers capture protocol spans but do not expose the dashboard trace API. A dashboard connected to the main HTTP server cannot inspect those separate processes.
+- Standalone `hayhooks mcp run` and `hayhooks a2a run` servers capture protocol spans but do not expose the dashboard trace API. A dashboard connected to the main HTTP server cannot inspect those separate processes. Use `hayhooks run --with-mcp --with-a2a` to inspect MCP and A2A traces in the dashboard.
 - Payload values are excluded by default. Disable the local trace API with `--without-tracing` and durable indexing/collection routes with `--without-monitoring` if needed.
 
 Moving from the browser dashboard? Read the [migration guide](../reference/tracing.md#migration-from-the-browser-dashboard). For exporter setup, see [tracing and OpenTelemetry](../reference/tracing.md); for every option, see the [CLI reference](cli-commands.md#dashboard).

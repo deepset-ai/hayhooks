@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -96,10 +97,10 @@ def deploy_yaml(  # noqa: PLR0913
 @pipeline.command()
 def deploy_files(
     ctx: typer.Context,
-    name: Annotated[str | None, typer.Option("--name", "-n", help="The name of the pipeline to deploy.")],
-    pipeline_dir: Path = typer.Argument(  # noqa: B008
-        help="The path to the directory containing the pipeline files to deploy."
-    ),
+    pipeline_dir: Annotated[
+        Path, typer.Argument(help="The path to the directory containing the pipeline files to deploy.")
+    ],
+    name: Annotated[str | None, typer.Option("--name", "-n", help="The name of the pipeline to deploy.")] = None,
     overwrite: Annotated[
         bool, typer.Option("--overwrite", "-o", help="Whether to overwrite the pipeline if it already exists.")
     ] = False,
@@ -122,7 +123,7 @@ def deploy_files(
             raise typer.Abort()
 
         if name is None:
-            name = pipeline_dir.stem
+            name = Path(os.path.abspath(pipeline_dir)).name
 
         payload = {"name": name, "files": files_dict, "save_files": not skip_saving_files, "overwrite": overwrite}
         _deploy_with_progress(ctx=ctx, name=name, endpoint="deploy_files", payload=payload)

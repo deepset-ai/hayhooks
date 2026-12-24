@@ -6,7 +6,6 @@ This directory contains various examples demonstrating different use cases and f
 
 | Example | Description | Key Features | Use Case |
 |---------|-------------|--------------|----------|
-| [terminal_chat_agent](./pipeline_wrappers/terminal_chat_agent/) | Chat with one deployed Agent using server workspace tools | Streamed tool calls and results, bounded UTF-8 file reads and writes, directory listings | Try and debug an Agent from the terminal with `hayhooks chat` |
 | [multi_llm_streaming](./pipeline_wrappers/multi_llm_streaming/) | Multiple LLM components with automatic streaming | • Two sequential LLMs<br/>• Automatic multi-component streaming<br/>• No special configuration needed<br/>• Shows default streaming behavior | Demonstrating how hayhooks automatically streams from all components in a pipeline |
 | [async_question_answer](./pipeline_wrappers/async_question_answer/) | Async question-answering pipeline with streaming support | • Async pipeline execution<br/>• Streaming responses<br/>• OpenAI Chat Generator<br/>• Both API and chat completion interfaces | Building conversational AI systems that need async processing and real-time streaming responses |
 | [async_hybrid_streaming](./pipeline_wrappers/async_hybrid_streaming/) | Pipeline with legacy sync-only components using hybrid mode | • Pipeline with a sync-only component (one without `run_async`)<br/>• `allow_sync_streaming_callbacks=True`<br/>• Automatic sync-to-async bridging<br/>• Migration example | Using sync-only components in async pipelines, migrating from sync to async gradually, handling third-party sync-only components |
@@ -27,6 +26,7 @@ This directory contains various examples demonstrating different use cases and f
 | [shared_code_between_wrappers](./shared_code_between_wrappers/) | Code sharing between pipeline wrappers | • Shared library imports<br/>• HAYHOOKS_ADDITIONAL_PYTHON_PATH<br/>• Multiple deployment strategies<br/>• Code reusability | Organizing complex projects with multiple pipelines that share common functionality |
 | [durable_execution](./durable_execution/) | Durable Pipeline served in durable mode | • `HAYHOOKS_DURABLE_MODE`<br/>• Checkpoint and retry<br/>• Typed approval and resume<br/>• Cancellation and SSE | Running long Pipelines detached from the request, with restart recovery |
 | [durable_chat_with_website](./durable_chat_with_website/) | Durable website Q&A served in durable mode | • Fetch checkpoint<br/>• Reconnectable SSE with `Last-Event-ID`<br/>• Bounded display chunks | Resuming network-bound work after a restart without repeating completed fetches |
+| [support_agent](./pipeline_wrappers/support_agent/) | One backend Agent served across REST, `hayhooks chat`, MCP, and A2A | • `hayhooks run --with-mcp --with-a2a`<br/>• `stream_agent_chat` tool cards<br/>• Custom `a2a_card` and MCP tool schema | Deploying one Agent once and reaching it over every protocol on one port |
 
 ## Programmatic examples
 

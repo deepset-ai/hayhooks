@@ -1,28 +1,20 @@
-import os
 import socket
 import sys
 from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import Context, copy_context
 from functools import lru_cache
-from itertools import repeat
 from os import PathLike
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-
-# Set CHAINLIT_APP_ROOT before any Chainlit imports (must be done before import)
-# ruff: noqa: E402
-
-_chainlit_app_dir = Path(__file__).parent / "chainlit_app"
-if _chainlit_app_dir.exists():
-    os.environ.setdefault("CHAINLIT_APP_ROOT", str(_chainlit_app_dir))
 
 from fastapi import FastAPI
 from fastapi.concurrency import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 from starlette.routing import Match, Mount, compile_path
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hayhooks.dashboard_auth import LOCAL_HOSTS, local_dashboard_token
 from hayhooks.server.exceptions import PipelineModeError
@@ -48,7 +40,6 @@ from hayhooks.server.tracing import (
 from hayhooks.server.utils.base_pipeline_wrapper import BasePipelineWrapper
 from hayhooks.server.utils.deploy_utils import (
     _build_run_route,
-    _remove_pipeline_routes,
     commit_prepared_pipeline,
     deploy_pipeline_files,
     deploy_pipeline_yaml,
@@ -57,7 +48,6 @@ from hayhooks.server.utils.deploy_utils import (
     read_pipeline_files_from_dir,
     rebuild_openapi,
     require_live_deployment,
-    saved_source_identity,
 )
 from hayhooks.server.utils.models import PreparedPipeline
 from hayhooks.server.utils.module_loader import durable_owner_dependency, inspect_durable_runner
@@ -87,8 +77,7 @@ def deploy_yaml_pipeline(app: FastAPI, pipeline_file_path: Path) -> dict:
     with open(pipeline_file_path, encoding="utf-8") as pipeline_file:
         source_code = pipeline_file.read()
 
-    options = {"save_file": False} if require_live_deployment(app).app_scoped else None
-    deployed_pipeline = deploy_pipeline_yaml(pipeline_name=name, source_code=source_code, app=app, options=options)
+    deployed_pipeline = deploy_pipeline_yaml(pipeline_name=name, source_code=source_code, app=app)
     log.info("Deployed pipeline from YAML: '{}'", deployed_pipeline["name"])
 
     return deployed_pipeline
@@ -171,25 +160,21 @@ def _deploy_pipelines_sequential(app: FastAPI, yaml_files: list[Path], pipeline_
     return deployed
 
 
-def _prepare_one(path: Path, *, private_package: bool) -> PreparedPipeline | None:
+def _prepare_one(path: Path) -> PreparedPipeline | None:
     """Prepare a single pipeline from a YAML file or a directory. Thread-safe."""
     if path.is_file():
-        return prepare_pipeline_yaml(
-            path.stem,
-            source_code=path.read_text(encoding="utf-8"),
-            options={"save_file": False} if private_package else None,
-        )
+        return prepare_pipeline_yaml(path.stem, source_code=path.read_text(encoding="utf-8"))
 
     files = read_pipeline_files_from_dir(path)
     if not files:
         log.warning("No files found in pipeline directory: '{}'", path)
         return None
-    return prepare_pipeline_files(path.name, files=files, save_files=False, private_package=private_package)
+    return prepare_pipeline_files(path.name, files=files, save_files=False)
 
 
-def _safe_prepare(path: Path, *, private_package: bool) -> PreparedPipeline | None:
+def _safe_prepare(path: Path) -> PreparedPipeline | None:
     try:
-        return _prepare_one(path, private_package=private_package)
+        return _prepare_one(path)
     except PipelineModeError:
         raise
     except Exception as e:
@@ -197,8 +182,8 @@ def _safe_prepare(path: Path, *, private_package: bool) -> PreparedPipeline | No
         return None
 
 
-def _prepare_with_context(source: Path, context: Context, private_package: bool) -> PreparedPipeline | None:
-    return context.run(_safe_prepare, source, private_package=private_package)
+def _prepare_with_context(source: Path, context: Context) -> PreparedPipeline | None:
+    return context.run(_safe_prepare, source)
 
 
 def _deploy_pipelines_parallel(app: FastAPI, yaml_files: list[Path], pipeline_dirs: list[Path]) -> int:
@@ -215,12 +200,7 @@ def _deploy_pipelines_parallel(app: FastAPI, yaml_files: list[Path], pipeline_di
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         contexts = [copy_context() for _ in sources]
-        private_packages = repeat(require_live_deployment(app).app_scoped)
-        prepared = [
-            pipeline
-            for pipeline in pool.map(_prepare_with_context, sources, contexts, private_packages)
-            if pipeline is not None
-        ]
+        prepared = [pipeline for pipeline in pool.map(_prepare_with_context, sources, contexts) if pipeline is not None]
 
     deployed = 0
     for p in prepared:
@@ -266,11 +246,6 @@ def deploy_pipelines(app: FastAPI, pipelines_dir: PathLike | str) -> None:
     if conflicts := live_registry.declared_names & file_names:
         msg = f"Pipeline names {sorted(conflicts)} are declared in both Python and the pipelines directory"
         raise PipelineModeError(msg)
-    source_identities = (
-        {name: saved_source_identity(name) for name in file_names.difference(live_registry.get_names())}
-        if live_registry.app_scoped
-        else {}
-    )
 
     total = len(yaml_files) + len(pipeline_dirs)
     if total == 0:
@@ -293,8 +268,6 @@ def deploy_pipelines(app: FastAPI, pipelines_dir: PathLike | str) -> None:
         ),
     ):
         deployed = deploy_fn(app, yaml_files, pipeline_dirs)
-    for name in source_identities.keys() & set(live_registry.get_names()):
-        live_registry.update_metadata(name, {"saved_source": source_identities[name]})
 
     log.info("Startup deploy complete: {}/{} pipelines deployed", deployed, total)
 
@@ -302,21 +275,15 @@ def deploy_pipelines(app: FastAPI, pipelines_dir: PathLike | str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     runtime = app.state.durable_runtime
+    mcp_session_manager = app.state.mcp_session_manager
     try:
         if not app.state.durable_mode and settings.pipelines_dir:
             deploy_pipelines(app, settings.pipelines_dir)
         if runtime is not None:
             await runtime.start()
-        yield
+        async with mcp_session_manager.run() if mcp_session_manager is not None else nullcontext():
+            yield
     finally:
-        pipeline_registry = app.state.pipeline_registry
-        if isinstance(pipeline_registry, _PipelineRegistry) and pipeline_registry.app_scoped:
-            # Drop this lifespan's file-backed deployments. A later startup
-            # reads saved sources again; Python declarations belong to the app.
-            for name in set(pipeline_registry.get_names()) - pipeline_registry.declared_names:
-                _remove_pipeline_routes(app, name)
-                pipeline_registry.remove(name)
-            app.openapi_schema = None
         if runtime is not None:
             try:
                 # Uvicorn drains or cancels open requests, SSE streams included, before lifespan shutdown;
@@ -330,6 +297,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 async with AsyncExitStack() as clients:
                     for client in app.state.durable_redis_clients:
                         clients.push_async_callback(client.aclose)
+
+
+class RootPathPrefixMiddleware:
+    """
+    Prefix request paths that arrive without the root path, as uvicorn's ``--root-path`` does.
+
+    Behind a proxy that strips the prefix, plain routes still match ``/mcp/status``,
+    but mounts only match ``/api/mcp/status``.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            root_path, path = scope.get("root_path", ""), scope["path"]
+            if root_path and path != root_path and not path.startswith(f"{root_path}/"):
+                scope = {**scope, "path": f"{root_path}{path}"}
+        await self.app(scope, receive, send)
 
 
 @lru_cache(maxsize=1)
@@ -362,15 +348,13 @@ def create_app(*, pipelines: Mapping[str, type[BasePipelineWrapper]] | None = No
     - Configures root path from settings if provided
     - Includes all router endpoints (status, draw, deploy, undeploy)
 
-    With ``durable_mode`` enabled, the pipelines load once from ``pipelines_dir``: deploy and
+    With ``durable_mode`` enabled, pipelines load once at startup: deploy and
     undeploy routes are absent, and durable wrappers are hosted by a fixed durable runtime.
     The mode is read once here; changing the setting later does not change a built app.
 
     Args:
-        pipelines: Application-owned wrapper classes keyed by deployment name. Each class is
-            instantiated and set up for this app. Its name is reserved against runtime changes;
-            other names can still be deployed from the configured directory or through the usual
-            routes. In durable mode the classes join the same fixed set as directory definitions.
+        pipelines: Imported wrapper classes keyed by deployment name. Each app sets up its own
+            instances. Declared names cannot be replaced or removed through runtime deployment.
 
     Returns:
         FastAPI: Configured FastAPI application instance
@@ -403,7 +387,8 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
         "version": get_package_version(),
     }
 
-    if root_path := settings.root_path:
+    # A trailing slash would make Starlette skip every mount, e.g. "/" + "/mcp" becomes "//mcp".
+    if root_path := settings.root_path.rstrip("/"):
         app_params["root_path"] = root_path
 
     app = FastAPI(**app_params)
@@ -412,6 +397,9 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     app.state.durable_runtime = None
     app.state.durable_redis_clients = ()
     app.state.durable_health = None
+    app.state.mcp_session_manager = None
+    app.state.mcp_enabled = False
+    app.state.a2a_enabled = False
     app.state.monitoring_enabled = settings.monitoring_enabled
     app.state.dashboard_token = None
     if (
@@ -426,8 +414,7 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     app.state.durable_store = settings.durable_store
 
     app.add_middleware(RequestIdMiddleware)
-    if isinstance(pipeline_registry, _PipelineRegistry) and pipeline_registry.app_scoped:
-        app.add_middleware(pipeline_registry.retain_request_sources)
+    app.add_middleware(RootPathPrefixMiddleware)
 
     # Check CORS settings before adding middleware
     check_cors_settings()
@@ -457,6 +444,17 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
     if settings.chainlit_enabled:
         _mount_chainlit_ui(app)
 
+    if settings.mcp_enabled:
+        from hayhooks.server.utils.mcp_utils import mount_mcp_app
+
+        app.state.mcp_session_manager = mount_mcp_app(app, pipeline_registry, path=settings.mcp_path)
+        app.state.mcp_enabled = app.state.mcp_session_manager is not None
+
+    if settings.a2a_enabled:
+        from hayhooks.server.utils.a2a_utils import mount_a2a_app
+
+        app.state.a2a_enabled = mount_a2a_app(app, pipeline_registry, path=settings.a2a_path)
+
     if isinstance(pipeline_registry, ImmutablePipelineRegistry) or pipeline_registry.declared_names:
         _add_startup_routes(app, pipeline_registry)
 
@@ -466,7 +464,7 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
 
 
 def _add_startup_routes(app: FastAPI, pipeline_registry: PipelineRegistry) -> None:
-    """Register typed run routes after every fixed route and mount exists."""
+    """Add the fixed run routes and durable deployments after every fixed route and mount exists."""
     wrappers = {
         name: wrapper for name in pipeline_registry.get_names() if (wrapper := pipeline_registry.get(name)) is not None
     }
@@ -478,12 +476,7 @@ def _add_startup_routes(app: FastAPI, pipeline_registry: PipelineRegistry) -> No
     # Durable-only and chat-only wrappers have no ordinary run endpoint.
     for name, wrapper in wrappers.items():
         metadata = pipeline_registry.get_metadata(name) or {}
-        if route := _build_run_route(
-            name,
-            wrapper,
-            request_model=metadata.get("request_model"),
-            registry_owned=isinstance(pipeline_registry, _PipelineRegistry),
-        ):
+        if route := _build_run_route(name, wrapper, request_model=metadata.get("request_model")):
             route_kwargs, route_metadata = route
             app.add_api_route(**route_kwargs)
             if isinstance(pipeline_registry, _PipelineRegistry):

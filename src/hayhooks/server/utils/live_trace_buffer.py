@@ -244,6 +244,32 @@ class _LiveTraceBuffer:
 
             self._evict_old_traces()
 
+    @staticmethod
+    def _merge_span_tags(trace_state: _TraceState, span: _SpanState, tags: Mapping[str, Any]) -> None:
+        span["tags"].update(_truncate_tag_values(dict(tags)))
+        if trace_state["entrypoint"] is None and (entrypoint := span["tags"].get("hayhooks.pipeline.name")) is not None:
+            trace_state["entrypoint"] = str(entrypoint)
+
+    def record_span_tags(
+        self,
+        *,
+        trace_id: str,
+        span_id: str,
+        tags: Mapping[str, Any],
+    ) -> None:
+        if not tags:
+            return
+        with self._lock:
+            trace_state = self._traces.get(trace_id)
+            if trace_state is None:
+                return
+
+            span = trace_state["spans"].get(span_id)
+            if span is None:
+                return
+
+            self._merge_span_tags(trace_state, span, tags)
+
     def record_span_finish(
         self,
         *,
@@ -265,12 +291,7 @@ class _LiveTraceBuffer:
             span["duration_ms"] = max(0, duration_ms)
             span["running"] = False
             if tags:
-                span["tags"].update(_truncate_tag_values(dict(tags)))
-                if (
-                    trace_state["entrypoint"] is None
-                    and (entrypoint := span["tags"].get("hayhooks.pipeline.name")) is not None
-                ):
-                    trace_state["entrypoint"] = str(entrypoint)
+                self._merge_span_tags(trace_state, span, tags)
             trace_state["updated_at_ms"] = completed_at_ms
             self._evict_old_traces()
 
@@ -378,6 +399,15 @@ def record_live_span_start(  # noqa: PLR0913
         start_time_ms=start_time_ms,
         tags=tags,
     )
+
+
+def record_live_span_tags(
+    *,
+    trace_id: str,
+    span_id: str,
+    tags: Mapping[str, Any],
+) -> None:
+    _TRACE_BUFFER.record_span_tags(trace_id=trace_id, span_id=span_id, tags=tags)
 
 
 def record_live_span_finish(

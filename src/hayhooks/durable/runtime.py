@@ -12,7 +12,7 @@ import secrets
 import sys
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -92,6 +92,8 @@ class RuntimeConfig:
     operational_backoff_max_seconds: float = 5.0
     # Hand thread-backed work still running after the shutdown grace to another process.
     release_running_on_close: bool = False
+    # Rewrites the display chunks buffered since the last flush before they are written, e.g. to merge text deltas.
+    compact_chunks: Callable[[tuple[bytes, ...]], Sequence[bytes]] | None = None
 
     def __post_init__(self) -> None:
         values = (
@@ -120,6 +122,8 @@ class RuntimeConfig:
             or self.operational_backoff_max_seconds < self.operational_backoff_min_seconds
         ):
             raise ValueError("runtime retry and backoff bounds are invalid")
+        if self.compact_chunks is not None and not callable(self.compact_chunks):
+            raise TypeError("compact_chunks must be callable")
 
 
 class _DeploymentState(Enum):
@@ -290,20 +294,28 @@ class DurableDeployment:
             wait.cancel()
         await asyncio.gather(*waits, return_exceptions=True)
         workers = [worker for worker in self._workers.values() if not worker.done()]
-        if not workers:
-            return
-        _, pending = await asyncio.wait(workers, timeout=max(0.0, self._shutdown_deadline - loop.time()))
-        stopping = set()
-        for worker in pending:
-            claim = self._claims.get(worker)
-            if claim is None:
-                worker.cancel()
-                stopping.add(worker)
-            elif claim.request_shutdown(worker, release_running=self.config.release_running_on_close):
-                stopping.add(worker)
-        if stopping:
-            grace = self.config.shutdown_grace_seconds
-            await asyncio.wait(stopping, timeout=max(0.0, self._shutdown_deadline + grace - loop.time()))
+        if workers:
+            _, pending = await asyncio.wait(workers, timeout=max(0.0, self._shutdown_deadline - loop.time()))
+            stopping = set()
+            for worker in pending:
+                claim = self._claims.get(worker)
+                if claim is None:
+                    worker.cancel()
+                    stopping.add(worker)
+                elif claim.request_shutdown(worker, release_running=self.config.release_running_on_close):
+                    stopping.add(worker)
+            if stopping:
+                grace = self.config.shutdown_grace_seconds
+                await asyncio.wait(stopping, timeout=max(0.0, self._shutdown_deadline + grace - loop.time()))
+        # A drain past the deadline is left to wait_drained(); cancelling it leaves the store's own tasks running.
+        with suppress(asyncio.TimeoutError):
+            remaining = self._shutdown_deadline + self.config.shutdown_grace_seconds - loop.time()
+            await asyncio.wait_for(self._drain_store(), timeout=max(0.0, remaining))
+
+    async def _drain_store(self) -> None:
+        drain = getattr(self.store, "drain", None)
+        if callable(drain):
+            await drain()
 
     async def wait_drained(self) -> None:
         """
@@ -321,6 +333,7 @@ class DurableDeployment:
             log.bind(deployment=self.name).info("Waiting for retained durable work to finish")
         while undrained := self._undrained():
             await asyncio.wait(undrained)
+        await self._drain_store()
 
     async def submit(
         self,
@@ -754,6 +767,7 @@ class DurableDeployment:
                 self.config.operational_backoff_min_seconds,
                 self.config.operational_backoff_max_seconds,
             ),
+            compact=self.config.compact_chunks,
         )
         worker = cast(asyncio.Task[None], asyncio.current_task())
         self._claims[worker] = claim

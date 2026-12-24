@@ -37,7 +37,7 @@ pip install 'hayhooks[chat]'
 hayhooks chat my-agent
 ```
 
-[Connect to your deployed Agent](docs/features/terminal-chat.md) to verify its responses and inspect tool arguments and results. Try the [workspace Agent example](examples/pipeline_wrappers/terminal_chat_agent/README.md) to list, read, and write text files. Models and tools run on the server.
+[Connect to your deployed Agent](docs/features/terminal-chat.md) to verify its responses and inspect tool arguments and results. Models and tools run on the server.
 
 ## Terminal dashboard
 

@@ -30,6 +30,7 @@ requires_haystack_v3 = pytest.mark.skipif(not _HAYSTACK_V3, reason="durable adap
 if _HAYSTACK_V3:
     from haystack import Pipeline, component
     from haystack.components.agents import Agent
+    from haystack.components.agents.agent import _INTERNAL_STATE_KEYS
     from haystack.components.agents.state import State
     from haystack.components.generators.chat import MockChatGenerator
     from haystack.core.errors import PipelineRuntimeError
@@ -299,6 +300,7 @@ async def test_agent_state_resume_and_final_checkpoint_are_recoverable(context_f
             messages=[message.text for message in state.data["messages"]],
             tools=state.data["tools"],
             hook_context=state.data["hook_context"],
+            live=(state.data.get("hook_point"), state.data.get("max_agent_steps")),
         )
 
     generator = RecordingChatGenerator()
@@ -307,6 +309,7 @@ async def test_agent_state_resume_and_final_checkpoint_are_recoverable(context_f
         tools=[],
         state_schema={"counter": {"type": int}},
         hooks={"before_run": [FunctionHook(function=capture)]},
+        max_agent_steps=5,
     )
     adapter = HaystackDurableAdapter(agent)
     context, _ = await create(kind=ExecutionKind.AGENT)
@@ -323,6 +326,8 @@ async def test_agent_state_resume_and_final_checkpoint_are_recoverable(context_f
             "continue_run": False,
             "tools": ["stale tool"],
             "hook_context": {"stale": True},
+            "max_agent_steps": 100,
+            "hook_point": "after_tool",
         },
     )
     before_version = context._claim.control.version
@@ -333,7 +338,7 @@ async def test_agent_state_resume_and_final_checkpoint_are_recoverable(context_f
     checkpoint = decode_checkpoint(checkpointed.payloads[PayloadKind.CHECKPOINT])
     assert isinstance(checkpoint.adapter_checkpoint, dict)
     serialized = checkpoint.adapter_checkpoint["state"]["data"]["serialized_data"]
-    assert not ({"tools", "hook_context"} & serialized.keys())
+    assert not ({"tools", "hook_context", "max_agent_steps", "hook_point"} & serialized.keys())
     assert len(checkpointed.progress) == 1
 
     with pytest.raises(_ExecutionSuspendedError):
@@ -369,12 +374,18 @@ async def test_agent_state_resume_and_final_checkpoint_are_recoverable(context_f
     finalized = await store.read(context.execution_id)
     assert finalized is not None and finalized.control.version == before_final + 1
     assert len(finalized.progress) == 2
+    live = seen.pop("live")
     assert seen == {
         "counter": 7,
         "messages": ["before restart", "after restart"],
         "tools": [],
         "hook_context": {"live": True},
     }
+    # Haystack versions that reserve these keys set them on every run, so the live values must survive a restore.
+    assert live == (
+        "before_run" if "hook_point" in _INTERNAL_STATE_KEYS else None,
+        5 if "max_agent_steps" in _INTERNAL_STATE_KEYS else None,
+    )
     assert result["counter"] == 7 and resumed.resume_input is None
 
     await claim.transition(ScheduleRetry(claim.control.fence, claim.worker_id, 0, 0, 2, b"{}"))

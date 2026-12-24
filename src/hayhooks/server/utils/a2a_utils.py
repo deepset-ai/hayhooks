@@ -1,15 +1,20 @@
 import traceback
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi.concurrency import iterate_in_threadpool, run_in_threadpool
 from haystack.dataclasses import StreamingChunk
 from haystack.lazy_imports import LazyImport
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.datastructures import URL
 from starlette.responses import JSONResponse
-from starlette.routing import Mount, Route
+from starlette.routing import Mount, Router
+from starlette.types import Receive, Scope, Send
+from starlette.websockets import WebSocketClose
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 from hayhooks.server.exceptions import PipelineModeError
 from hayhooks.server.logger import log
@@ -330,46 +335,152 @@ def create_agent_executor(pipeline_name: str, pipeline_registry: PipelineRegistr
     return HayhooksAgentExecutor(pipeline_name)
 
 
-def _create_agent_mount(pipeline_registry: PipelineRegistry, pipeline_name: str, base_url: str) -> Mount:
-    card = create_agent_card(pipeline_name, base_url, pipeline_registry)
-    request_handler = DefaultRequestHandler(
-        agent_executor=create_agent_executor(pipeline_name, pipeline_registry),
-        task_store=InMemoryTaskStore(),
-        agent_card=card,
-    )
-    routes = [
-        *create_agent_card_routes(card),
-        *create_jsonrpc_routes(request_handler, rpc_url="/", enable_v0_3_compat=settings.a2a_v0_3_compat),
-    ]
-    log.debug(
-        "Created A2A mount for pipeline '{}' at '/{}' with v0.3_compat={}",
-        pipeline_name,
-        pipeline_name,
-        settings.a2a_v0_3_compat,
-    )
-    return Mount(f"/{pipeline_name}", routes=routes)
+def _scope_base_url(scope: Scope) -> str:
+    """Derive the mounted A2A base URL (including any outer Mount prefix) from an HTTP scope."""
+    prefix = scope.get("root_path", "").rstrip("/")
+    url_scope = {**scope, "path": f"{prefix}/" if prefix else "/", "query_string": b"", "root_path": ""}
+    return str(URL(scope=url_scope)).rstrip("/")
 
 
-def _mount_exposable_agent(
-    pipeline_registry: PipelineRegistry, pipeline_name: str, base_url: str, *, strict: bool
-) -> Mount | None:
-    """Mount an exposable pipeline's agent; unless *strict*, skip it when it cannot be mounted."""
-    if pipeline_name in _RESERVED_PATHS:
-        if strict:
-            msg = f"Pipeline '{pipeline_name}' uses a path reserved by the A2A server; rename its definition"
-            raise PipelineModeError(msg)
-        log.warning("Skipping pipeline '{}': the path is reserved by the A2A server", pipeline_name)
-        return None
+class _DynamicA2ADispatcher:
+    """ASGI dispatcher that resolves A2A agent routes against the live pipeline registry."""
 
-    # One failing agent card (e.g. a malformed a2a_card override) must not
-    # take down the other agents of a mutable registry
-    try:
-        return _create_agent_mount(pipeline_registry, pipeline_name, base_url)
-    except Exception as e:
-        if strict:
-            raise
-        log.opt(exception=True).warning("Skipping pipeline '{}': failed to build A2A agent: {}", pipeline_name, e)
-        return None
+    def __init__(
+        self,
+        pipeline_registry: PipelineRegistry,
+        *,
+        explicit_base_url: str | None,
+        strict: bool,
+    ) -> None:
+        self._registry = pipeline_registry
+        self._explicit_base_url = explicit_base_url.rstrip("/") if explicit_base_url else None
+        self._strict = strict
+        # One request handler (and task store) per deployed wrapper; only the card depends on the base URL
+        self._rpc_routes: dict[str, tuple[BasePipelineWrapper, list[Any]]] = {}
+
+    def resolve_base_url(self, scope: Scope) -> str:
+        return self._explicit_base_url or _scope_base_url(scope)
+
+    def get_agent_router(self, pipeline_name: str, base_url: str, *, strict: bool | None = None) -> Router | None:
+        is_strict = self._strict if strict is None else strict
+        if pipeline_name in _RESERVED_PATHS:
+            if is_strict:
+                msg = f"Pipeline '{pipeline_name}' uses a path reserved by the A2A server; rename its definition"
+                raise PipelineModeError(msg)
+            log.warning("Skipping pipeline '{}': the path is reserved by the A2A server", pipeline_name)
+            return None
+
+        if not is_a2a_exposable(self._registry, pipeline_name):
+            return None
+
+        wrapper = self._registry.get(pipeline_name)
+        if wrapper is None:
+            return None
+
+        for stale in self._rpc_routes.keys() - set(self._registry.get_names()):
+            del self._rpc_routes[stale]
+
+        try:
+            card = create_agent_card(pipeline_name, base_url, self._registry)
+            cached = self._rpc_routes.get(pipeline_name)
+            if cached is None or cached[0] is not wrapper:
+                handler = DefaultRequestHandler(
+                    agent_executor=create_agent_executor(pipeline_name, self._registry),
+                    task_store=InMemoryTaskStore(),
+                    agent_card=card,
+                )
+                rpc_routes = create_jsonrpc_routes(handler, rpc_url="/", enable_v0_3_compat=settings.a2a_v0_3_compat)
+                cached = (wrapper, rpc_routes)
+                self._rpc_routes[pipeline_name] = cached
+        except Exception as e:
+            if is_strict:
+                raise
+            log.opt(exception=True).warning("Skipping pipeline '{}': failed to build A2A agent: {}", pipeline_name, e)
+            return None
+
+        return Router(routes=[*create_agent_card_routes(card), *cached[1]])
+
+    def exposable_names(self, probe_base_url: str, *, strict: bool | None = None) -> list[str]:
+        names: list[str] = []
+        for name in self._registry.get_names():
+            if not is_a2a_exposable(self._registry, name):
+                continue
+            if self.get_agent_router(name, probe_base_url, strict=strict) is not None:
+                names.append(name)
+        return names
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await WebSocketClose()(scope, receive, send)
+            return
+
+        root_path = scope.get("root_path", "")
+        raw_path = scope.get("path", "")
+        route_path = raw_path[len(root_path) :] if root_path and raw_path.startswith(root_path) else raw_path
+        trimmed = route_path.lstrip("/")
+
+        if trimmed in {"status", "status/"} and scope.get("method") in {"GET", "HEAD"}:
+            agents = self.exposable_names(self.resolve_base_url(scope), strict=False)
+            response = JSONResponse({"status": "ok", "agents": agents})
+            await response(scope, receive, send)
+            return
+
+        pipeline_name, _, remainder = trimmed.partition("/")
+        if not pipeline_name or pipeline_name in _RESERVED_PATHS:
+            response = JSONResponse({"detail": "Not Found"}, status_code=404)
+            await response(scope, receive, send)
+            return
+
+        base_url = self.resolve_base_url(scope)
+        router = self.get_agent_router(pipeline_name, base_url, strict=False)
+        if router is None:
+            response = JSONResponse({"detail": "Not Found"}, status_code=404)
+            await response(scope, receive, send)
+            return
+
+        matched_prefix = f"{root_path.rstrip('/')}/{pipeline_name}"
+        child_scope = {
+            **scope,
+            "root_path": matched_prefix,
+            "path": f"{matched_prefix}/{remainder}",
+        }
+        await router(child_scope, receive, send)
+
+
+def _build_a2a_app(
+    *,
+    base_url: str | None,
+    debug: bool,
+    pipeline_registry: PipelineRegistry,
+    mounted: bool,
+) -> Starlette:
+    strict = isinstance(pipeline_registry, ImmutablePipelineRegistry)
+    if strict and not mounted:
+        require_ordinary_pipelines(pipeline_registry, "A2A")
+
+    probe_url = (base_url or get_a2a_base_url()).rstrip("/")
+    if not mounted and ("//0.0.0.0" in probe_url or "//[::]" in probe_url):
+        log.warning(
+            "Agent cards will advertise the wildcard bind address ({}) which remote clients cannot connect to. "
+            "Set HAYHOOKS_A2A_EXTERNAL_URL (or --external-url) to the server's reachable base URL.",
+            probe_url,
+        )
+
+    dispatcher = _DynamicA2ADispatcher(pipeline_registry, explicit_base_url=base_url, strict=strict)
+    agent_names = dispatcher.exposable_names(probe_url, strict=strict)
+    for pipeline_name in agent_names:
+        log.info("Exposing pipeline '{}' as A2A agent at {}/{}/", pipeline_name, probe_url, pipeline_name)
+    if not agent_names and not mounted:
+        log.warning(
+            "No pipelines exposable as A2A agents. "
+            "A pipeline must implement run_chat_completion or run_chat_completion_async."
+        )
+
+    app = Starlette(debug=debug, routes=[Mount("/", app=dispatcher)])
+    if not mounted:
+        configure_tracing()
+        instrument_starlette_app(app)
+    return app
 
 
 def create_a2a_app(
@@ -378,61 +489,50 @@ def create_a2a_app(
     """
     Create a Starlette app exposing deployed pipelines as A2A agents.
 
-    Each exposable pipeline is mounted under ``/{pipeline_name}/`` with its
+    Each exposable pipeline is served under ``/{pipeline_name}/`` with its
     agent card at ``/{pipeline_name}/.well-known/agent-card.json`` and the
     JSON-RPC binding at ``POST /{pipeline_name}/``.
-
-    NOTE: mounts are built from the registry at startup; pipelines deployed or
-    undeployed at runtime require a restart to be reflected.
 
     *registry* defaults to the mutable singleton outside durable mode. With an immutable
     registry, an exposable pipeline whose agent cannot be mounted fails startup instead of
     being skipped.
 
     Raises:
-        PipelineModeError: If an immutable registry has a durable pipeline or a pipeline on a reserved path.
+        PipelineModeError: If a standalone immutable registry has a durable pipeline or a pipeline on a reserved path.
     """
     a2a_import.check()
-
     pipeline_registry = resolve_registry(registry)
-    strict = isinstance(pipeline_registry, ImmutablePipelineRegistry)
-    if strict:
-        require_ordinary_pipelines(pipeline_registry, "A2A")
+    resolved_base_url = (base_url or get_a2a_base_url()).rstrip("/")
+    return _build_a2a_app(
+        base_url=resolved_base_url,
+        debug=debug,
+        pipeline_registry=pipeline_registry,
+        mounted=False,
+    )
 
-    base_url = (base_url or get_a2a_base_url()).rstrip("/")
-    if "//0.0.0.0" in base_url or "//[::]" in base_url:
-        log.warning(
-            "Agent cards will advertise the wildcard bind address ({}) which remote clients cannot connect to. "
-            "Set HAYHOOKS_A2A_EXTERNAL_URL (or --external-url) to the server's reachable base URL.",
-            base_url,
-        )
 
-    agent_names: list[str] = []
-    mounts: list[Mount] = []
-    for pipeline_name in pipeline_registry.get_names():
-        if not is_a2a_exposable(pipeline_registry, pipeline_name):
-            continue
-
-        mount = _mount_exposable_agent(pipeline_registry, pipeline_name, base_url, strict=strict)
-        if mount is None:
-            continue
-
-        mounts.append(mount)
-        agent_names.append(pipeline_name)
-        log.info("Exposing pipeline '{}' as A2A agent at {}/{}/", pipeline_name, base_url, pipeline_name)
-
-    if not agent_names:
-        log.warning(
-            "No pipelines exposable as A2A agents. "
-            "A pipeline must implement run_chat_completion or run_chat_completion_async."
-        )
-
-    async def handle_status(request: Request) -> JSONResponse:  # noqa: ARG001
-        return JSONResponse({"status": "ok", "agents": agent_names})
-
-    app = Starlette(debug=debug, routes=[Route("/status", endpoint=handle_status), *mounts])
-    log.debug("Created A2A Starlette app with {} mounted agent(s): {}", len(agent_names), agent_names)
-
-    configure_tracing()
-    instrument_starlette_app(app)
-    return app
+def mount_a2a_app(
+    app: "FastAPI",
+    pipeline_registry: PipelineRegistry,
+    *,
+    path: str = "/a2a",
+) -> bool:
+    """Mount the dynamic A2A dispatcher onto *app* at *path*. Returns True if mounted."""
+    try:
+        a2a_import.check()
+    except ImportError:
+        msg = "A2A is enabled but not installed. Install with: pip install 'hayhooks[a2a]'"
+        if isinstance(pipeline_registry, ImmutablePipelineRegistry):
+            raise PipelineModeError(msg) from None
+        log.warning(msg)
+        return False
+    sub_app = _build_a2a_app(
+        # The external URL is the server's public origin, as for the standalone server
+        base_url=f"{settings.a2a_external_url.rstrip('/')}{app.root_path}{path}" if settings.a2a_external_url else None,
+        debug=settings.show_tracebacks,
+        pipeline_registry=pipeline_registry,
+        mounted=True,
+    )
+    app.mount(path, sub_app, name="a2a")
+    log.info("Mounted A2A server at '{}'", path)
+    return True
