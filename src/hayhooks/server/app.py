@@ -1,6 +1,6 @@
 import socket
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, nullcontext
 from contextvars import Context, copy_context
@@ -19,8 +19,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from hayhooks.dashboard_auth import LOCAL_HOSTS, local_dashboard_token
 from hayhooks.server.exceptions import PipelineModeError
 from hayhooks.server.logger import RequestIdMiddleware, intercept_stdlib_logging, log, log_elapsed
-from hayhooks.server.pipelines.loader import build_immutable_host
-from hayhooks.server.pipelines.registry import ImmutablePipelineRegistry, PipelineRegistry, registry
+from hayhooks.server.pipelines.loader import build_immutable_host, declared_registrations
+from hayhooks.server.pipelines.registry import ImmutablePipelineRegistry, PipelineRegistry, _PipelineRegistry, registry
 from hayhooks.server.routers import (
     create_openai_router,
     deploy_router,
@@ -234,13 +234,18 @@ def deploy_pipelines(app: FastAPI, pipelines_dir: PathLike | str) -> None:
     Raises:
         PipelineModeError: In durable mode, or if a wrapper is durable.
     """
-    require_live_deployment(app)
+    live_registry = require_live_deployment(app)
     pipelines_dir = init_pipeline_dir(pipelines_dir)
     log.info("Pipelines dir set to: '{}'", pipelines_dir)
     pipelines_path = Path(pipelines_dir)
 
     yaml_files = list(pipelines_path.glob("*.y*ml"))
     pipeline_dirs = [d for d in pipelines_path.iterdir() if d.is_dir()]
+
+    file_names = {p.stem for p in yaml_files} | {p.name for p in pipeline_dirs}
+    if conflicts := live_registry.declared_names & file_names:
+        msg = f"Pipeline names {sorted(conflicts)} are declared in both Python and the pipelines directory"
+        raise PipelineModeError(msg)
 
     total = len(yaml_files) + len(pipeline_dirs)
     if total == 0:
@@ -335,7 +340,7 @@ def get_package_version() -> str:
     return "0.0.0"
 
 
-def create_app() -> FastAPI:
+def create_app(*, pipelines: Mapping[str, type[BasePipelineWrapper]] | None = None) -> FastAPI:
     """
     Create and configure a FastAPI application.
 
@@ -343,9 +348,13 @@ def create_app() -> FastAPI:
     - Configures root path from settings if provided
     - Includes all router endpoints (status, draw, deploy, undeploy)
 
-    With ``durable_mode`` enabled, the pipelines load once from ``pipelines_dir``: deploy and
+    With ``durable_mode`` enabled, pipelines load once at startup: deploy and
     undeploy routes are absent, and durable wrappers are hosted by a fixed durable runtime.
     The mode is read once here; changing the setting later does not change a built app.
+
+    Args:
+        pipelines: Imported wrapper classes keyed by deployment name. Each app sets up its own
+            instances. Declared names cannot be replaced or removed through runtime deployment.
 
     Returns:
         FastAPI: Configured FastAPI application instance
@@ -363,7 +372,9 @@ def create_app() -> FastAPI:
     configure_tracing()
 
     if settings.durable_mode:
-        return build_immutable_host(settings.pipelines_dir, _build_app)
+        return build_immutable_host(settings.pipelines_dir, _build_app, pipelines=pipelines)
+    if pipelines is not None:
+        return _build_app(_PipelineRegistry(declared_registrations(dict(pipelines), allow_durable=False)))
     return _build_app(registry)
 
 
@@ -444,15 +455,15 @@ def _build_app(pipeline_registry: PipelineRegistry) -> FastAPI:
 
         app.state.a2a_enabled = mount_a2a_app(app, pipeline_registry, path=settings.a2a_path)
 
-    if durable_mode:
-        _add_immutable_pipelines(app, pipeline_registry)
+    if isinstance(pipeline_registry, ImmutablePipelineRegistry) or pipeline_registry.declared_names:
+        _add_startup_routes(app, pipeline_registry)
 
     instrument_fastapi_app(app)
 
     return app
 
 
-def _add_immutable_pipelines(app: FastAPI, pipeline_registry: ImmutablePipelineRegistry) -> None:
+def _add_startup_routes(app: FastAPI, pipeline_registry: PipelineRegistry) -> None:
     """Add the fixed run routes and durable deployments after every fixed route and mount exists."""
     wrappers = {
         name: wrapper for name in pipeline_registry.get_names() if (wrapper := pipeline_registry.get(name)) is not None
@@ -466,9 +477,12 @@ def _add_immutable_pipelines(app: FastAPI, pipeline_registry: ImmutablePipelineR
     for name, wrapper in wrappers.items():
         metadata = pipeline_registry.get_metadata(name) or {}
         if route := _build_run_route(name, wrapper, request_model=metadata.get("request_model")):
-            route_kwargs, _metadata = route
+            route_kwargs, route_metadata = route
             app.add_api_route(**route_kwargs)
-    _add_durable_deployments(app, {name: wrappers[name] for name in pipeline_registry.durable_names()})
+            if isinstance(pipeline_registry, _PipelineRegistry):
+                pipeline_registry.update_metadata(name, route_metadata)
+    if isinstance(pipeline_registry, ImmutablePipelineRegistry):
+        _add_durable_deployments(app, {name: wrappers[name] for name in pipeline_registry.durable_names()})
 
 
 def _matches_existing_route(app: FastAPI, path: str) -> bool:

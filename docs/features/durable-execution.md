@@ -146,7 +146,7 @@ with an owner ID.
 
 | | Default mode | Durable mode |
 |---|---|---|
-| Pipeline set | Startup directory plus live deploy/undeploy | The startup directory, fixed until restart |
+| Pipeline set | Startup directory plus live deploy/undeploy | Directory and Python declarations, fixed until restart |
 | Deploy/undeploy HTTP routes | Available | Absent, including from OpenAPI (`404`) |
 | MCP `deploy_pipeline`/`undeploy_pipeline` tools | Available | Neither listed nor callable |
 | Python deployment helpers | Available | Raise `PipelineModeError` before any side effect |
@@ -168,7 +168,9 @@ endpoints do not exist there.
 Startup loads every entry of `HAYHOOKS_PIPELINES_DIR` and fails if any of them
 fails, so a typo never becomes a silently missing pipeline:
 
-- The directory must exist and be readable; an empty directory is valid.
+- The directory must be readable if present. A missing directory is allowed only
+  when the app supplies at least one [imported wrapper](../advanced/advanced-configuration.md#register-wrappers-from-your-python-package)
+  to `create_app(pipelines=...)`. Hayhooks does not create the directory in durable mode.
 - Top-level `.yml`/`.yaml` files are YAML pipelines, and first-level
   directories are wrapper pipelines. A directory without `pipeline_wrapper.py`
   fails startup, including a leftover one that holds only `__pycache__`. Entries starting with a dot and `__pycache__` are skipped;

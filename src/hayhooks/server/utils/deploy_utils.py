@@ -37,7 +37,7 @@ from hayhooks.server.pipelines.models import (
     get_response_class_from_callable,
     get_run_api_method,
 )
-from hayhooks.server.pipelines.registry import ImmutablePipelineRegistry, registry
+from hayhooks.server.pipelines.registry import ImmutablePipelineRegistry, _PipelineRegistry, registry
 from hayhooks.server.pipelines.sse import SSEStream
 from hayhooks.server.tracing import (
     SPAN_PIPELINE_DEPLOY,
@@ -87,21 +87,27 @@ def _with_deploy_lock(func: Callable) -> Callable:
     return wrapper
 
 
-def require_live_deployment(app: FastAPI | None = None) -> None:
+def require_live_deployment(app: FastAPI | None = None, pipeline_name: str | None = None) -> _PipelineRegistry:
     """
-    Reject a pipeline mutation in durable mode, where the pipeline set is fixed at startup.
+    Get the mutable registry for a deployment, checking before touching files, modules or routes.
 
     Raises:
         PipelineModeError: If durable mode is enabled or *app* serves an immutable registry.
+        PipelineAlreadyExistsError: If *pipeline_name* is declared in application code.
     """
-    if settings.durable_mode or (
-        app is not None and isinstance(getattr(app.state, "pipeline_registry", None), ImmutablePipelineRegistry)
-    ):
+    app_registry = getattr(app.state, "pipeline_registry", None) if app is not None else None
+    if settings.durable_mode or isinstance(app_registry, ImmutablePipelineRegistry):
         msg = (
             "Pipelines cannot be deployed or undeployed in durable mode (HAYHOOKS_DURABLE_MODE); "
             "change the pipelines directory and restart the server instead"
         )
         raise PipelineModeError(msg)
+
+    target = app_registry if isinstance(app_registry, _PipelineRegistry) else registry
+    if pipeline_name is not None and pipeline_name in target.declared_names:
+        msg = f"Pipeline '{pipeline_name}' is declared by the application; change its Python declaration and restart"
+        raise PipelineAlreadyExistsError(msg)
+    return target
 
 
 async def _offload(func: Callable, **kwargs: Any) -> Any:
@@ -684,8 +690,8 @@ def add_pipeline_api_route(
     Raises:
         PipelineModeError: In durable mode, before any route or metadata changes.
     """
-    require_live_deployment(app)
-    metadata = registry.get_metadata(pipeline_name) or {}
+    target = require_live_deployment(app, pipeline_name)
+    metadata = target.get_metadata(pipeline_name) or {}
     route = _build_run_route(pipeline_name, pipeline_wrapper, request_model=metadata.get("request_model"))
     if route is None:
         # If neither run_api nor run_api_async is implemented,
@@ -700,7 +706,7 @@ def add_pipeline_api_route(
 
     _remove_pipeline_routes(app, pipeline_name)
     app.add_api_route(**route_kwargs)
-    registry.update_metadata(pipeline_name, route_metadata)
+    target.update_metadata(pipeline_name, route_metadata)
 
     if not _defer_openapi_rebuild:
         log.bind(pipeline_name=pipeline_name).debug("Setting up FastAPI app")
@@ -746,10 +752,11 @@ def _register_prepared_pipeline(
     Raises:
         PipelineAlreadyExistsError: If the pipeline already exists at commit time.
     """
+    target = require_live_deployment(app, pipeline_name)
     clog = log.bind(pipeline_name=pipeline_name)
 
     # Commit resolves overwrite semantics before registration.
-    if registry.get(pipeline_name):
+    if target.get(pipeline_name):
         msg = f"Pipeline '{pipeline_name}' already exists"
         raise PipelineAlreadyExistsError(msg)
 
@@ -760,7 +767,7 @@ def _register_prepared_pipeline(
         metadata.update(extra_metadata)
 
     clog.debug("Adding pipeline to registry with metadata: {}", metadata)
-    registry.add(pipeline_name, pipeline_wrapper, metadata=metadata)
+    target.add(pipeline_name, pipeline_wrapper, metadata=metadata)
     clog.success("Pipeline '{}' successfully added to registry", pipeline_name)
 
     if app:
@@ -771,7 +778,7 @@ def _register_prepared_pipeline(
                 _remove_pipeline_routes(app, pipeline_name)
             except BaseException as error:
                 clog.bind(exception_type=type(error).__name__).error("Failed to remove candidate pipeline routes")
-            registry.remove(pipeline_name)
+            target.remove(pipeline_name)
             raise
 
     return {"name": pipeline_name}
@@ -888,7 +895,7 @@ def _restore_replaced_pipeline(
 ) -> None:
     """Republish the pipeline a failed commit removed, reporting when that fails too."""
     try:
-        registry.add(pipeline_name, pipeline_wrapper, metadata=metadata)
+        require_live_deployment(app).add(pipeline_name, pipeline_wrapper, metadata=metadata)
         if app:
             add_pipeline_api_route(app, pipeline_name, pipeline_wrapper, _defer_openapi_rebuild=_defer_openapi_rebuild)
     except Exception as restore_error:
@@ -930,7 +937,7 @@ def commit_prepared_pipeline(
         PipelineModeError: In durable mode, or if the prepared wrapper is durable.
         PipelineRollbackError: If the commit failed and the replaced pipeline could not be restored.
     """
-    require_live_deployment(app)
+    target = require_live_deployment(app, prepared.name)
     validate_pipeline_name(prepared.name)
     _reject_mounted_name(app, prepared.name)
     if source_files is not None or (overwrite and cleanup_files_on_overwrite):
@@ -949,8 +956,8 @@ def commit_prepared_pipeline(
         ),
     ):
         reject_durable_wrapper(prepared.wrapper)
-        old_wrapper = registry.get(prepared.name)
-        old_metadata = registry.get_metadata(prepared.name)
+        old_wrapper = target.get(prepared.name)
+        old_metadata = target.get_metadata(prepared.name)
         if old_wrapper is not None and not overwrite:
             msg = f"Pipeline '{prepared.name}' already exists"
             raise PipelineAlreadyExistsError(msg)
@@ -967,7 +974,7 @@ def commit_prepared_pipeline(
 
             if old_wrapper is not None:
                 log.bind(pipeline_name=prepared.name).debug("Clearing existing pipeline '{}'", prepared.name)
-                registry.remove(prepared.name)
+                target.remove(prepared.name)
                 old_removed = True
                 if app:
                     _remove_pipeline_routes(app, prepared.name)
@@ -1026,7 +1033,7 @@ def deploy_pipeline_files(
         PipelineModeError: In durable mode, or if the wrapper is durable.
         PipelineRollbackError: If the deployment failed and the replaced pipeline could not be restored.
     """
-    require_live_deployment(app)
+    target = require_live_deployment(app, pipeline_name)
     validate_pipeline_name(pipeline_name)
     _reject_mounted_name(app, pipeline_name)
     validate_file_keys(files)
@@ -1046,7 +1053,7 @@ def deploy_pipeline_files(
             }
         ),
     ):
-        if registry.get(pipeline_name) is not None and not overwrite:
+        if target.get(pipeline_name) is not None and not overwrite:
             msg = f"Pipeline '{pipeline_name}' already exists"
             raise PipelineAlreadyExistsError(msg)
 
@@ -1110,7 +1117,7 @@ def deploy_pipeline_yaml(
         InvalidYamlIOError: If the YAML is missing inputs/outputs declarations.
         PipelineModeError: In durable mode.
     """
-    require_live_deployment(app)
+    require_live_deployment(app, pipeline_name)
     validate_pipeline_name(pipeline_name)
     _reject_mounted_name(app, pipeline_name)
     _pipeline_source_paths(Path(settings.pipelines_dir), pipeline_name)
@@ -1222,7 +1229,7 @@ def undeploy_pipeline(pipeline_name: str, app: FastAPI | None = None) -> None:
         HTTPException: If the pipeline is not found in the registry (404).
         PipelineModeError: In durable mode.
     """
-    require_live_deployment(app)
+    target = require_live_deployment(app, pipeline_name)
     _pipeline_source_paths(Path(settings.pipelines_dir), pipeline_name)
     with trace_operation(
         SPAN_PIPELINE_UNDEPLOY,
@@ -1235,11 +1242,11 @@ def undeploy_pipeline(pipeline_name: str, app: FastAPI | None = None) -> None:
         ),
     ):
         # Check if pipeline exists in registry
-        if pipeline_name not in registry.get_names():
+        if pipeline_name not in target.get_names():
             raise HTTPException(status_code=404, detail=f"Pipeline '{pipeline_name}' not found")
 
         # Remove pipeline from registry
-        registry.remove(pipeline_name)
+        target.remove(pipeline_name)
 
         # Clean up sys.modules for wrapper-based pipelines
         unload_pipeline_modules(pipeline_name)

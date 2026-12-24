@@ -50,6 +50,38 @@ if __name__ == "__main__":
 
 This allows you to build custom applications with Hayhooks as the core engine while adding your own business logic and integrations.
 
+### Register wrappers from your Python package
+
+An application that ships its agents or pipelines as a Python package can pass imported
+`BasePipelineWrapper` classes to `create_app`. The mapping keys are the deployment names.
+For example, if your package already defines a `SupportAgent` wrapper:
+
+```python
+from hayhooks import create_app, run_app
+from my_assistant.agents import SupportAgent
+
+app = create_app(pipelines={"support": SupportAgent})
+
+if __name__ == "__main__":
+    run_app(app)
+```
+
+Hayhooks creates one instance per name and calls its `setup()` in the original Python
+package. A wrapper implementing `run_api` or `run_api_async` gets a
+typed `POST /support/run` endpoint. Chat wrappers are available through the existing
+OpenAI-compatible endpoints under the same model name. An application can register the
+same class under another name to get a separate instance.
+
+Passing a mapping gives the app its own registry. Use distinct names for directory
+pipelines and Python declarations. In live mode, file wrappers use their deployment
+names as Python module names, so avoid names that shadow your application packages.
+The deploy and undeploy endpoints return HTTP 409 for names declared in Python.
+To change a declaration, edit the mapping and restart the app.
+
+In durable mode, a nonempty mapping can stand alone without a pipelines directory.
+If the directory exists, Hayhooks loads both sources into one fixed registry at
+startup. An unreadable directory or an invalid definition still fails startup.
+
 ### Example: API Key Authentication
 
 For a complete, production-oriented example that adds middleware-based API key authentication (multiple keys, Swagger Authorize button, timing-safe validation), see the [API Key Auth example](https://github.com/deepset-ai/hayhooks/tree/main/examples/programmatic/api_key_auth).

@@ -16,9 +16,12 @@ class _PipelineRegistry:
     All pipelines are stored as BasePipelineWrapper instances (or subclasses like YAMLPipelineWrapper).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, declarations: Iterable["PipelineRegistration"] = ()) -> None:
         self._pipelines: dict[str, BasePipelineWrapper] = {}
         self._metadata: dict[str, dict[str, Any]] = {}
+        for registration in declarations:
+            self.add(registration.name, registration.wrapper, metadata=dict(registration.metadata))
+        self.declared_names = frozenset(self._pipelines)
 
     def add(
         self, name: str, pipeline_wrapper: BasePipelineWrapper, metadata: dict[str, Any] | None = None

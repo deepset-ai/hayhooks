@@ -22,8 +22,8 @@ Hayhooks can be configured via environment variables. Most app settings use the 
 ### HAYHOOKS_PIPELINES_DIR
 
 - Default: `./pipelines`
-- Description: Directory containing pipelines to auto-deploy on startup. In durable mode it must exist,
-  and it is the complete, fixed pipeline set
+- Description: Directory containing pipelines to auto-deploy on startup. In durable mode it must exist
+  unless the application declares at least one wrapper with `create_app(pipelines=...)`.
 
 ### HAYHOOKS_ADDITIONAL_PYTHON_PATH
 
