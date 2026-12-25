@@ -1,4 +1,8 @@
-from hayhooks.server.pipelines.utils import get_input_files, get_last_user_input_text
+from hayhooks.server.pipelines.utils import (
+    chat_messages_from_openai_response,
+    get_input_files,
+    get_last_user_input_text,
+)
 
 
 class TestGetLastUserInputText:
@@ -206,3 +210,43 @@ class TestGetInputFiles:
         ]
         result = get_input_files(items)
         assert result[0]["filename"] == "doc.pdf"
+
+
+def _call(call_id: str) -> dict:
+    return {"type": "function_call", "call_id": call_id, "name": "weather", "arguments": f'{{"city": "{call_id}"}}'}
+
+
+def _output(call_id: str) -> dict:
+    return {"type": "function_call_output", "call_id": call_id, "output": f"result {call_id}"}
+
+
+def _outline(items: list[dict]) -> list[tuple[str, list[str | None]]]:
+    """Role of every converted message, with the ids of the tool calls it makes or answers."""
+    return [
+        (message.role.value, [c.id for c in message.tool_calls] + [r.origin.id for r in message.tool_call_results])
+        for message in chat_messages_from_openai_response(items)
+    ]
+
+
+class TestChatMessagesFromOpenAIResponse:
+    def test_parallel_function_calls_share_one_assistant_message(self):
+        items = [{"role": "user", "content": "Weather?"}, _call("a"), _call("b"), _output("a"), _output("b")]
+
+        assert _outline(items) == [("user", []), ("assistant", ["a", "b"]), ("tool", ["a"]), ("tool", ["b"])]
+        tool_calls = chat_messages_from_openai_response(items)[1].tool_calls
+        assert [call.arguments for call in tool_calls] == [{"city": "a"}, {"city": "b"}]
+
+    def test_skipped_items_do_not_split_parallel_function_calls(self):
+        items = [_call("a"), {"type": "reasoning", "id": "rs_1", "summary": []}, _call("b"), _output("a"), _output("b")]
+
+        assert _outline(items) == [("assistant", ["a", "b"]), ("tool", ["a"]), ("tool", ["b"])]
+
+    def test_sequential_function_calls_stay_separate(self):
+        items = [_call("a"), _output("a"), _call("b"), _output("b")]
+
+        assert _outline(items) == [("assistant", ["a"]), ("tool", ["a"]), ("assistant", ["b"]), ("tool", ["b"])]
+
+    def test_function_call_is_not_merged_into_assistant_text(self):
+        items = [{"role": "assistant", "content": "Let me check."}, _call("a"), _output("a")]
+
+        assert _outline(items) == [("assistant", []), ("assistant", ["a"]), ("tool", ["a"])]

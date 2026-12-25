@@ -157,6 +157,19 @@ def _extract_call_id(item: dict[str, Any], *, generate_if_missing: bool) -> str 
     return None
 
 
+def _append_tool_call(messages: list[ChatMessage], tool_call: ToolCall) -> None:
+    """
+    Add a tool call to the assistant turn it belongs to.
+
+    Parallel calls arrive as consecutive items. They must share one message, because chat models expect the
+    results of all tool calls of an assistant message before the next assistant message.
+    """
+    if messages and (previous_calls := messages[-1].tool_calls):
+        messages[-1] = ChatMessage.from_assistant(tool_calls=[*previous_calls, tool_call])
+    else:
+        messages.append(ChatMessage.from_assistant(tool_calls=[tool_call]))
+
+
 def chat_messages_from_openai_response(input_items: list[dict[str, Any]]) -> list[ChatMessage]:
     """
     Convert OpenAI Responses API input items to Haystack ``ChatMessage`` objects.
@@ -167,7 +180,7 @@ def chat_messages_from_openai_response(input_items: list[dict[str, Any]]) -> lis
     Handles three item types:
 
     - **message** (user / system / developer / assistant) → ``ChatMessage``
-    - **function_call** → ``ChatMessage.from_assistant`` with a ``ToolCall``
+    - **function_call** → ``ChatMessage.from_assistant`` with a ``ToolCall`` (consecutive calls share one message)
     - **function_call_output** → ``ChatMessage.from_tool`` with matching origin
 
     This is the Responses API counterpart of building a ``messages`` list from
@@ -191,7 +204,7 @@ def chat_messages_from_openai_response(input_items: list[dict[str, Any]]) -> lis
 
             tool_call = ToolCall(tool_name=tool_name, arguments=arguments, id=call_id)
             tool_calls_by_id[call_id] = tool_call  # ty: ignore[invalid-assignment]
-            messages.append(ChatMessage.from_assistant(tool_calls=[tool_call]))
+            _append_tool_call(messages, tool_call)
             continue
 
         if item_type == "function_call_output":
