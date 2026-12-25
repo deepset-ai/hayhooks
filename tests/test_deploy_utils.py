@@ -896,6 +896,15 @@ class PipelineWrapper(BasePipelineWrapper):
             assert "🚀" in content
 
 
+@pytest.mark.parametrize("content", ["prompt: 'Grüße 🌍'\n", "prompt: |\r\n  one\r\n  two\r\n"], ids=["utf8", "crlf"])
+@pytest.mark.parametrize("filename", ["pipeline.yml", "config.txt"], ids=["yaml-pipeline", "wrapper-file"])
+def test_save_pipeline_files_writes_content_unchanged(test_settings, filename, content):
+    saved_paths = save_pipeline_files("byte_exact", {filename: content}, pipelines_dir=test_settings.pipelines_dir)
+
+    (path,) = saved_paths.values()
+    assert Path(path).read_bytes() == content.encode("utf-8")
+
+
 class TestFormatRunStreamChunk:
     def test_content_chunk(self):
         from haystack.dataclasses import StreamingChunk

@@ -198,7 +198,8 @@ def save_pipeline_files(pipeline_name: str, files: dict[str, str], pipelines_dir
             content = next(iter(files.values()))
             file_path = require_contained_path(pipelines_path / f"{pipeline_name}.yml", pipelines_path)
             log.debug("Saving YAML pipeline file: '{}'", file_path)
-            file_path.write_text(content)
+            # Write the content as sent: UTF-8 is what the loaders read, on every platform.
+            file_path.write_text(content, encoding="utf-8", newline="")
             return {f"{pipeline_name}.yml": str(file_path)}
 
         # Multiple files
@@ -211,7 +212,7 @@ def save_pipeline_files(pipeline_name: str, files: dict[str, str], pipelines_dir
         for filename, content in files.items():
             file_path = require_contained_path(pipeline_dir / filename, pipeline_dir)
             file_path.parent.mkdir(parents=True, exist_ok=True)
-            file_path.write_text(content)
+            file_path.write_text(content, encoding="utf-8", newline="")
             saved_files[filename] = str(file_path)
 
         return saved_files
