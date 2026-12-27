@@ -42,9 +42,9 @@ def _format_sse_chunk(formatted: str | bytes) -> str:
     if text == "":
         return "data:\n\n"
 
-    lines = text.splitlines()
-    if not lines:
-        return "data:\n\n"
+    # SSE recognizes only CR, LF and CRLF. Keep the final empty field so a
+    # client joining the data fields with LF recovers a trailing newline.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
     data_lines = "".join(f"data: {line}\n" for line in lines)
     return f"{data_lines}\n"

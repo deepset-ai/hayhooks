@@ -70,6 +70,33 @@ async def test_streaming_response_from_async_gen_honors_media_type():
         await sse_stream.stream.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_sse_preserves_line_breaks_at_chunk_boundaries(use_async):
+    def chunks():
+        yield "first\n"
+        yield "\n"
+        yield b"second\r\nthird\r"
+        yield "a\u2028b"
+        yield ""
+
+    async def async_chunks():
+        for chunk in chunks():
+            yield chunk
+
+    response = _streaming_response_from_result(SSEStream(async_chunks() if use_async else chunks()))
+    assert isinstance(response, StreamingResponse)
+
+    # EventSource joins the data fields of each event with a newline.
+    assert [frame async for frame in response.body_iterator] == [
+        "data: first\ndata: \n\n",
+        "data: \ndata: \n\n",
+        "data: second\ndata: third\ndata: \n\n",
+        "data: a\u2028b\n\n",
+        "data:\n\n",
+    ]
+
+
 def test_load_pipeline_module():
     pipeline_name = "chat_with_website"
     pipeline_dir_path = Path("tests/test_files/files/chat_with_website")
