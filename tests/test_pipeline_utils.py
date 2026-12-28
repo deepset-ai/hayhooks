@@ -241,6 +241,26 @@ class TestChatMessagesFromOpenAIResponse:
 
         assert _outline(items) == [("assistant", ["a", "b"]), ("tool", ["a"]), ("tool", ["b"])]
 
+    def test_reasoning_with_role_and_text_does_not_split_parallel_function_calls(self):
+        reasoning = {
+            "type": "reasoning",
+            "role": "assistant",
+            "content": [{"type": "reasoning_text", "text": "Two cities, two calls."}],
+        }
+        items = [_call("a"), reasoning, _call("b"), _output("a"), _output("b")]
+
+        assert _outline(items) == [("assistant", ["a", "b"]), ("tool", ["a"]), ("tool", ["b"])]
+
+    def test_parallel_function_calls_in_openai_format(self):
+        items = [{"role": "assistant", "content": "Let me check."}, _call("a"), _call("b"), _output("a"), _output("b")]
+
+        messages = [message.to_openai_dict_format() for message in chat_messages_from_openai_response(items)]
+
+        assert [message["role"] for message in messages] == ["assistant", "assistant", "tool", "tool"]
+        assert messages[0]["content"] == "Let me check."
+        assert [call["id"] for call in messages[1]["tool_calls"]] == ["a", "b"]
+        assert [message["tool_call_id"] for message in messages[2:]] == ["a", "b"]
+
     def test_sequential_function_calls_stay_separate(self):
         items = [_call("a"), _output("a"), _call("b"), _output("b")]
 

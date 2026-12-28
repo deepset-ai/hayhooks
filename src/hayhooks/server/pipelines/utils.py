@@ -222,7 +222,7 @@ def chat_messages_from_openai_response(input_items: list[dict[str, Any]]) -> lis
 
         role = item.get("role")
         text = _content_to_text(item.get("content"))
-        if not text:
+        if not text or item_type not in ("message", None):
             continue
         if role == "user":
             messages.append(ChatMessage.from_user(text))
